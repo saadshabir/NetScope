@@ -564,3 +564,123 @@ fn non_transport_frames_advance_the_anomaly_window() {
         assert_eq!(summary["unsupported_packets"], u64::from(!malformed));
     }
 }
+
+#[test]
+fn capture_time_checkpoints_expire_idle_shards_in_input_order() {
+    let dir = TempRunDir::new("ordered-flow-expiry");
+    let input = dir.file("input.pcap");
+    let mut fixture = pcap::Capture::from_file(fixture_path("port-scan.pcap")).unwrap();
+    let mut capture = fixture.savefile(&input).unwrap();
+    let packet = fixture.next_packet().unwrap();
+    let mut frame = packet.data.to_vec();
+    let mut header = *packet.header;
+    let mut write = |sec, usec, port: u16| {
+        header.ts.tv_sec = sec;
+        header.ts.tv_usec = usec;
+        frame[36..38].copy_from_slice(&port.to_be_bytes());
+        capture.write(&pcap::Packet::new(&header, &frame));
+    };
+    for port in 1..=32 {
+        write(1, 0, port);
+    }
+    // At the exact timeout all original tuples are still active.
+    write(61, 0, 33);
+    // Reuse one old tuple, then deliver older frames for the other expired tuples.
+    write(121, 0, 1);
+    for port in 2..=32 {
+        write(2, 0, port);
+    }
+    // The last half-second crosses port 33's timeout without a periodic sweep.
+    write(121, 500_000, 1);
+    capture.flush().unwrap();
+    drop(capture);
+    std::fs::write(
+        dir.file("config.toml"),
+        "[pipeline]\nchannel_capacity = 1\n",
+    )
+    .unwrap();
+
+    for args in [
+        &[][..],
+        &["--pipeline", "--workers", "1"],
+        &["--pipeline", "--workers", "4"],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_netscope"))
+            .current_dir(&dir.0)
+            .args([
+                "--read-pcap",
+                "input.pcap",
+                "--quiet",
+                "--config",
+                "config.toml",
+                "--export-json",
+                "flows.json",
+                "--summary-json",
+                "summary.json",
+                "--expired-flows-jsonl",
+                "expired.jsonl",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let read_json = |name| -> Value {
+            serde_json::from_slice(&std::fs::read(dir.file(name)).unwrap()).unwrap()
+        };
+        let summary = read_json("summary.json");
+        assert_eq!(summary["flows_created"], 65);
+        assert_eq!(summary["flows_expired"], 64);
+        assert_eq!(summary["flows_evicted"], 0);
+        let flows = read_json("flows.json");
+        assert_eq!(flows.as_array().unwrap().len(), 1);
+        assert_eq!(flows[0]["packets_total"], 2);
+        let expired = std::fs::read_to_string(dir.file("expired.jsonl")).unwrap();
+        assert_eq!(expired.lines().count(), 64);
+        std::fs::remove_file(dir.file("expired.jsonl")).unwrap();
+    }
+}
+
+#[test]
+fn failed_json_export_still_writes_requested_csv() {
+    let dir = TempRunDir::new("export-errors");
+    for args in [&[][..], &["--pipeline", "--workers", "2"]] {
+        let output = Command::new(env!("CARGO_BIN_EXE_netscope"))
+            .current_dir(&dir.0)
+            .arg("--read-pcap")
+            .arg(fixture_path("normal.pcap"))
+            .args([
+                "--quiet",
+                "--export-json",
+                "missing/flows.json",
+                "--export-csv",
+                "flows.csv",
+                "--summary-json",
+                "summary.json",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        let summary: Value =
+            serde_json::from_slice(&std::fs::read(dir.file("summary.json")).unwrap()).unwrap();
+        assert_eq!(summary["status"], "failed");
+        assert!(
+            summary["output_errors"][0]
+                .as_str()
+                .unwrap()
+                .contains("flow JSON export")
+        );
+        assert!(
+            std::fs::read_to_string(dir.file("flows.csv"))
+                .unwrap()
+                .lines()
+                .count()
+                > 1
+        );
+        std::fs::remove_file(dir.file("flows.csv")).unwrap();
+    }
+}

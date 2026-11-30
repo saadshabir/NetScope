@@ -96,48 +96,14 @@ impl TcpSeqTracker {
 }
 
 pub(crate) fn tcp_sequence_len(header: &TcpHeader<'_>, network: Option<&NetworkHeader<'_>>) -> u32 {
-    let payload_len = header.payload().len() as u32;
-    let mut len = payload_len;
-    if header.syn() {
-        len = len.saturating_add(1);
-    }
-    if header.fin() {
-        len = len.saturating_add(1);
-    }
-
-    if let Some(net) = network {
-        match net {
-            NetworkHeader::Ipv4(hdr) => {
-                let total_len = hdr.total_length() as usize;
-                let hdr_len = hdr.header_len();
-                if total_len >= hdr_len + header.header_len() {
-                    let ip_payload = total_len - hdr_len;
-                    let tcp_payload = ip_payload.saturating_sub(header.header_len());
-                    len = tcp_payload as u32;
-                    if header.syn() {
-                        len = len.saturating_add(1);
-                    }
-                    if header.fin() {
-                        len = len.saturating_add(1);
-                    }
-                }
-            }
-            NetworkHeader::Ipv6(hdr) => {
-                let payload_len = hdr.payload().len();
-                if payload_len >= header.header_len() {
-                    let tcp_payload = payload_len - header.header_len();
-                    len = tcp_payload as u32;
-                    if header.syn() {
-                        len = len.saturating_add(1);
-                    }
-                    if header.fin() {
-                        len = len.saturating_add(1);
-                    }
-                }
-            }
-            NetworkHeader::Arp(_) => {}
-        }
-    }
-
-    len
+    let transport_len = match network {
+        Some(NetworkHeader::Ipv4(ip)) => (ip.total_length() as usize).checked_sub(ip.header_len()),
+        Some(NetworkHeader::Ipv6(ip)) => (ip.payload_length() as usize)
+            .checked_sub(ip.transport_offset() - crate::protocol::ipv6::IPV6_HEADER_LEN),
+        _ => None,
+    };
+    let payload_len = transport_len
+        .and_then(|len| len.checked_sub(header.header_len()))
+        .unwrap_or_else(|| header.payload().len());
+    payload_len as u32 + u32::from(header.syn()) + u32::from(header.fin())
 }

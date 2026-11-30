@@ -16,6 +16,7 @@ import re
 import select
 import shutil
 import shlex
+import signal
 import socket
 import statistics
 import struct
@@ -25,6 +26,7 @@ import tempfile
 import threading
 import time
 import uuid
+from contextlib import ExitStack
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -461,27 +463,37 @@ def _client_control_frame(opcode: int, payload: bytes) -> bytes:
     return header + mask + masked
 
 
-def _dashboard_connect(port: int) -> tuple[socket.socket, bytearray]:
-    sock = socket.create_connection(("127.0.0.1", port), timeout=5.0)
-    sock.settimeout(5.0)
-    key = base64.b64encode(os.urandom(16)).decode("ascii")
-    request = (
-        f"GET /ws HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
-        "Upgrade: websocket\r\nConnection: Upgrade\r\n"
-        f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
-    )
-    sock.sendall(request.encode("ascii"))
-    received = bytearray()
-    while b"\r\n\r\n" not in received:
-        received.extend(sock.recv(4096))
-        if len(received) > 16384:
-            raise ConnectionError("dashboard returned oversized websocket headers")
-    boundary = received.index(b"\r\n\r\n") + 4
-    headers = bytes(received[:boundary]).decode("latin-1")
-    if " 101 " not in headers.splitlines()[0]:
-        raise ConnectionError(f"dashboard websocket upgrade failed: {headers.splitlines()[0]}")
-    sock.setblocking(False)
-    return sock, bytearray(received[boundary:])
+def _dashboard_connect(port: int, deadline: float) -> tuple[socket.socket, bytearray]:
+    sock = socket.create_connection(("127.0.0.1", port), timeout=min(5.0, max(0.001, deadline - time.monotonic())))
+    try:
+        key = base64.b64encode(os.urandom(16)).decode("ascii")
+        request = (
+            f"GET /ws HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
+            "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+            f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        )
+        sock.sendall(request.encode("ascii"))
+        received = bytearray()
+        while b"\r\n\r\n" not in received:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("dashboard handshake timed out")
+            sock.settimeout(min(5.0, remaining))
+            chunk = sock.recv(4096)
+            if not chunk:
+                raise ConnectionError("dashboard closed during websocket upgrade")
+            received.extend(chunk)
+            if len(received) > 16384:
+                raise ConnectionError("dashboard returned oversized websocket headers")
+        boundary = received.index(b"\r\n\r\n") + 4
+        headers = bytes(received[:boundary]).decode("latin-1")
+        if " 101 " not in headers.splitlines()[0]:
+            raise ConnectionError(f"dashboard websocket upgrade failed: {headers.splitlines()[0]}")
+        sock.setblocking(False)
+        return sock, bytearray(received[boundary:])
+    except BaseException:
+        sock.close()
+        raise
 
 
 def _decode_ws_buffer(buffer: bytearray) -> tuple[list[tuple[int, bytes]], bool]:
@@ -603,15 +615,25 @@ def read_dashboard_frames(
     }
 
 
-def _pump_pipe(pipe: Any, destination: Path, ready: threading.Event | None = None) -> None:
+def _pump_pipe(pipe: Any, destination: Path, stop: socket.socket, ready: threading.Event | None) -> None:
+    marker = b"Web dashboard:"
+    tail = b""
     with destination.open("wb") as output:
         while True:
-            line = pipe.readline()
-            if not line:
-                break
-            output.write(line)
-            if ready is not None and b"Web dashboard:" in line:
-                ready.set()
+            readable, _, _ = select.select([pipe, stop], [], [])
+            if pipe not in readable:
+                return
+            chunk = os.read(pipe.fileno(), 65536)
+            if not chunk:
+                return
+            output.write(chunk)
+            if ready is not None and not ready.is_set():
+                data = tail + chunk
+                if marker in data:
+                    ready.set()
+                tail = data[-(len(marker) - 1):]
+            if stop in readable:
+                return
 
 
 def run_process(
@@ -631,57 +653,39 @@ def run_process(
     started_at = utc_now()
     start = time.perf_counter()
     dashboard: dict[str, Any] | None = None
-    process: subprocess.Popen[bytes]
-    try:
-        if dashboard_port is None:
-            with stdout_path.open("wb") as stdout, stderr_path.open("wb") as stderr:
-                process = subprocess.Popen(
-                    measured_command,
-                    cwd=ROOT,
-                    stdout=stdout,
-                    stderr=stderr,
-                    start_new_session=(os.name == "posix"),
-                )
-                try:
-                    exit_code = process.wait(timeout=timeout)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    process.wait()
-                    raise TimeoutError(f"benchmark process exceeded {timeout:g}s timeout")
-        else:
-            ready = threading.Event()
-            process = subprocess.Popen(
-                measured_command,
-                cwd=ROOT,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                bufsize=0,
-                start_new_session=(os.name == "posix"),
-            )
-            assert process.stdout is not None and process.stderr is not None
-            stdout_thread = threading.Thread(
-                target=_pump_pipe,
-                args=(process.stdout, stdout_path, ready),
-                daemon=True,
-            )
-            stderr_thread = threading.Thread(
-                target=_pump_pipe,
-                args=(process.stderr, stderr_path),
-                daemon=True,
-            )
-            stdout_thread.start()
-            stderr_thread.start()
-            websocket: socket.socket | None = None
-            websocket_buffer = bytearray()
-            try:
-                ready_until = time.monotonic() + min(timeout, 15.0)
-                while not ready.is_set() and time.monotonic() < ready_until:
-                    if process.poll() is not None:
-                        break
+    deadline = time.monotonic() + timeout
+    with ExitStack() as files:
+        capture_dashboard = dashboard_port is not None
+        process = subprocess.Popen(
+            measured_command,
+            cwd=ROOT,
+            stdout=subprocess.PIPE if capture_dashboard else files.enter_context(stdout_path.open("wb")),
+            stderr=subprocess.PIPE if capture_dashboard else files.enter_context(stderr_path.open("wb")),
+            bufsize=0,
+            start_new_session=(os.name == "posix"),
+        )
+        readers: list[threading.Thread] = []
+        stop_writer: socket.socket | None = None
+        try:
+            if dashboard_port is not None:
+                ready = threading.Event()
+                assert process.stdout is not None and process.stderr is not None
+                files.enter_context(process.stdout)
+                files.enter_context(process.stderr)
+                stop_reader, stop_writer = socket.socketpair()
+                files.enter_context(stop_reader)
+                files.enter_context(stop_writer)
+                for pipe, path, event in ((process.stdout, stdout_path, ready), (process.stderr, stderr_path, None)):
+                    reader = threading.Thread(target=_pump_pipe, args=(pipe, path, stop_reader, event), daemon=True)
+                    reader.start()
+                    readers.append(reader)
+                ready_until = min(deadline, time.monotonic() + 15.0)
+                while not ready.is_set() and time.monotonic() < ready_until and process.poll() is None:
                     ready.wait(0.02)
                 if ready.is_set() and process.poll() is None:
-                    websocket, websocket_buffer = _dashboard_connect(dashboard_port)
-                    dashboard = read_dashboard_frames(websocket, websocket_buffer, process, timeout)
+                    websocket, buffer = _dashboard_connect(dashboard_port, deadline)
+                    with websocket:
+                        dashboard = read_dashboard_frames(websocket, buffer, process, deadline - time.monotonic())
                 else:
                     dashboard = {
                         "hello_received": False,
@@ -689,23 +693,33 @@ def run_process(
                         "connection_error": "dashboard readiness signal was not observed before the capture ended",
                         "measurement_limit": "server-to-local-WebSocket-client delivery; does not measure browser rendering",
                     }
+            exit_code = process.wait(timeout=max(0, deadline - time.monotonic()))
+            for reader in readers:
+                reader.join(timeout=max(0, deadline - time.monotonic()))
+                if reader.is_alive():
+                    raise TimeoutError(f"benchmark output remained open after {timeout:g}s")
+        except BaseException as error:
+            # The timer and its measured descendants share a dedicated session.
+            # The group can outlive the timer, even if poll() has reaped it.
+            if os.name == "posix":
                 try:
-                    exit_code = process.wait(timeout=timeout)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    process.wait()
-                    raise TimeoutError(f"dashboard benchmark exceeded {timeout:g}s timeout")
-            finally:
-                if websocket is not None:
-                    websocket.close()
-                stdout_thread.join(timeout=5.0)
-                stderr_thread.join(timeout=5.0)
-        wall = time.perf_counter() - start
-    except BaseException:
-        if "process" in locals() and process.poll() is None:
-            process.kill()
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            else:
+                process.kill()
             process.wait()
-        raise
+            if isinstance(error, subprocess.TimeoutExpired):
+                raise TimeoutError(f"benchmark process exceeded {timeout:g}s timeout") from error
+            raise
+        finally:
+            # EOF on this socket wakes both readers even if a detached child
+            # inherited a log pipe and still has its write end open.
+            if stop_writer is not None:
+                stop_writer.close()
+            for reader in readers:
+                reader.join(timeout=1.0)
+    wall = time.perf_counter() - start
 
     raw_time = resource_path.read_text(errors="replace") if resource_path.exists() else ""
     resources = parse_time_output(raw_time, adapter_name)

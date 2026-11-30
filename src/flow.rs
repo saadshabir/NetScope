@@ -129,12 +129,72 @@ mod tests {
             for (flow, snapshot) in &web {
                 assert_eq!(flow.delta_bytes, snapshot.bytes_total);
             }
-            assert_eq!(tracker.top_flows_by_delta(1)[0].delta_bytes, 1700);
-            assert_eq!(tracker.top_flows_with_snapshot(1)[0].0.delta_bytes, 1700);
-            assert_eq!(tracker.top_flows_by_delta(usize::MAX).len(), 16);
-            assert_eq!(tracker.top_flows_with_snapshot(usize::MAX).len(), 16);
             assert!(tracker.top_flows_by_delta(1).is_empty());
             assert!(tracker.top_flows_with_snapshot(1).is_empty());
+        }
+    }
+
+    #[test]
+    fn reused_tuple_expires_between_periodic_sweeps() {
+        for deep in [false, true] {
+            let mut tracker = FlowTracker::new(1.0, 1, deep, deep, deep);
+            let frame = clock_test_frame(true, 443, false);
+            let packet = parse_packet_with_linktype(&frame, LinkType::Ethernet).unwrap();
+            let mut events = Vec::new();
+            tracker.observe_collect(10.0, 100, &packet, &mut events);
+            assert_eq!(tracker.maybe_expire(11.0), 0);
+            tracker.observe_collect(11.25, 40, &packet, &mut events);
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].reason, ExpiredFlowReason::Timeout);
+            assert_eq!(events[0].flow.bytes_total, 100);
+            assert_eq!(
+                tracker.stats(),
+                FlowTrackerStats {
+                    created: 2,
+                    expired: 1,
+                    evicted: 0
+                }
+            );
+            assert_eq!(tracker.snapshot()[0].bytes_total, 40);
+        }
+    }
+
+    #[test]
+    fn candidate_reports_skip_bytes_from_earlier_intervals() {
+        for deep in [false, true] {
+            let mut tracker = FlowTracker::new(60.0, 10, deep, deep, deep);
+            let frames = [
+                clock_test_frame(false, 1, false),
+                clock_test_frame(true, 2, false),
+            ];
+            let packets = frames
+                .each_ref()
+                .map(|f| parse_packet_with_linktype(f, LinkType::Ethernet).unwrap());
+            let keys = packets.each_ref().map(|p| flow_key_from_packet(p).unwrap());
+            tracker.observe(1.0, 900, &packets[0]);
+            tracker.observe(1.0, 600, &packets[1]);
+            tracker.top_flows_with_snapshot_for_keys(&keys[..1], 1);
+            tracker.observe(2.0, 50, &packets[1]);
+            let ranked = tracker.top_flows_with_snapshot_for_keys(&keys, 2);
+            assert_eq!(ranked.len(), 1);
+            assert_eq!(ranked[0].0.delta_bytes, 50);
+            assert_eq!(ranked[0].1.bytes_total, 650);
+        }
+    }
+
+    #[test]
+    fn truncated_ipv6_tcp_uses_wire_payload_after_extensions() {
+        let mut frame = clock_test_frame(true, 443, false);
+        frame[20] = 60; // destination options, then TCP
+        frame.splice(54..54, [6, 0, 0, 0, 0, 0, 0, 0]);
+        frame[18..20].copy_from_slice(&128u16.to_be_bytes());
+        for captured_payload in [0, 10, 100] {
+            frame.resize(82 + captured_payload, 0);
+            let packet = parse_packet_with_linktype(&frame, LinkType::Ethernet).unwrap();
+            let Some(TransportHeader::Tcp(tcp)) = &packet.transport else {
+                panic!("expected TCP")
+            };
+            assert_eq!(tcp_sequence_len(tcp, packet.network.as_ref()), 100);
         }
     }
 
@@ -288,7 +348,7 @@ mod tests {
     #[test]
     fn full_and_scale_flows_preserve_early_and_long_range_times() {
         for deep in [false, true] {
-            let mut tracker = FlowTracker::new(120.0, 100, deep, deep, deep);
+            let mut tracker = FlowTracker::new(5_000_030.0, 100, deep, deep, deep);
             for (ts, port) in [
                 (100.25, 1000),
                 (90.0, 1001),
@@ -316,7 +376,7 @@ mod tests {
             assert_eq!(flow.first_seen, 80.5);
             assert_eq!(flow.last_seen, 5_000_100.125);
             assert_eq!(flow.duration_secs, 5_000_019.625);
-            assert_eq!(tracker.maybe_expire(5_000_101.0), 1);
+            assert_eq!(tracker.maybe_expire(5_000_131.0), 1);
             assert_eq!(tracker.len(), 1);
         }
     }
@@ -610,18 +670,18 @@ mod tests {
 
         let total = entry.total_bytes();
         assert_eq!(entry.stats_delta(), 128);
-        assert_eq!(entry.web_delta(), 128);
+        assert_eq!(entry.interval_bytes(0), 128);
         assert_eq!(entry.tcp_state(), Some(TcpState::SynSent));
         assert_eq!(entry.client(), Some(FlowDirection::AtoB));
         assert_eq!(entry.first_seen(), 1.0);
         assert_eq!(entry.last_seen(), 2.0);
 
         entry.mark_stats_reported();
-        entry.mark_web_reported();
+        entry.begin_web_interval(1);
 
         assert_eq!(entry.total_bytes(), total);
         assert_eq!(entry.stats_delta(), 0);
-        assert_eq!(entry.web_delta(), 0);
+        assert_eq!(entry.interval_bytes(1), 0);
     }
 
     #[test]

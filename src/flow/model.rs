@@ -38,7 +38,9 @@ pub struct FlowEntry {
     #[serde(skip)]
     pub(crate) last_report_bytes_stats: u64,
     #[serde(skip)]
-    pub(crate) last_report_bytes_web: u64,
+    last_report_bytes_web: u64,
+    #[serde(skip)]
+    web_interval: u32,
     #[serde(skip)]
     fin_seen: u8,
     #[serde(skip)]
@@ -71,10 +73,31 @@ impl FlowEntry {
             rtt_samples: 0,
             last_report_bytes_stats: 0,
             last_report_bytes_web: 0,
+            web_interval: 0,
             fin_seen: 0,
             referenced: false,
             a_to_b_seq: TcpSeqTracker::new(),
             b_to_a_seq: TcpSeqTracker::new(),
+        }
+    }
+
+    pub(crate) fn reset_web_interval(&mut self, interval: u32) {
+        self.web_interval = interval;
+        self.last_report_bytes_web = self.total_bytes();
+    }
+
+    pub(crate) fn begin_web_interval(&mut self, interval: u32) {
+        if self.web_interval != interval {
+            self.reset_web_interval(interval);
+        }
+    }
+
+    pub(crate) fn interval_bytes(&self, interval: u32) -> u64 {
+        if self.web_interval == interval {
+            self.total_bytes()
+                .saturating_sub(self.last_report_bytes_web)
+        } else {
+            0
         }
     }
 

@@ -261,14 +261,11 @@ async fn ingest_task(mut rx: mpsc::Receiver<CaptureEvent>, state: Arc<AppState>)
                 };
                 broadcast_frame(&state, frame_seq, frame).await;
             }
-            CaptureEvent::Packet(sample) => {
+            CaptureEvent::Packet(sample, stored) => {
+                state.packet_store.write().await.push(stored);
                 if pending_packets.len() < MAX_PENDING_PACKETS {
                     pending_packets.push(sample);
                 }
-            }
-            CaptureEvent::PacketStored(stored) => {
-                let mut store = state.packet_store.write().await;
-                store.push(stored);
             }
             CaptureEvent::Alert(alert) => {
                 if pending_alerts.len() < MAX_PENDING_ALERTS {
@@ -569,10 +566,7 @@ async fn handle_ws(mut socket: WebSocket, state: Arc<AppState>) {
                                             layers: stored.layers.clone(),
                                             hex_dump: stored.hex_dump.clone(),
                                         }),
-                                        None => {
-                                            // Packet no longer in buffer -- ignore
-                                            continue;
-                                        }
+                                        None => WsServerMsg::PacketDetailExpired { id },
                                     };
                                     drop(store);
                                     if let Ok(json) = serde_json::to_string(&response)
@@ -1130,15 +1124,23 @@ mod tests {
         let (tx, rx) = mpsc::channel(64);
         let task = tokio::spawn(ingest_task(rx, state.clone()));
         for id in 0..=MAX_PENDING_PACKETS {
-            tx.send(CaptureEvent::Packet(PacketSample {
-                id: id as u64,
-                ts: 0.0,
-                len: 0,
-                protocol: String::new(),
-                src: String::new(),
-                dst: String::new(),
-                info: String::new(),
-            }))
+            tx.send(CaptureEvent::Packet(
+                PacketSample {
+                    id: id as u64,
+                    ts: 0.0,
+                    len: 0,
+                    protocol: String::new(),
+                    src: String::new(),
+                    dst: String::new(),
+                    info: String::new(),
+                },
+                crate::web::messages::StoredPacket {
+                    id: id as u64,
+                    ts: 0.0,
+                    layers: vec![],
+                    hex_dump: String::new(),
+                },
+            ))
             .await
             .unwrap();
         }
@@ -1174,6 +1176,23 @@ mod tests {
         };
         let hello_json: serde_json::Value = serde_json::from_str(&hello_text).expect("hello json");
         assert_eq!(hello_json["type"], "hello");
+
+        socket
+            .send(WsMessage::Text(
+                r#"{"type":"get_packet_detail","id":700}"#.into(),
+            ))
+            .await
+            .unwrap();
+        let reply = tokio::time::timeout(Duration::from_secs(1), socket.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let detail: serde_json::Value = serde_json::from_str(reply.to_text().unwrap()).unwrap();
+        assert_eq!(
+            detail,
+            serde_json::json!({"type": "packet_detail_expired", "id": 700})
+        );
 
         let frame_seq = 1;
         let tick = test_tick(frame_seq);

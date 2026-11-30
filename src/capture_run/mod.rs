@@ -2,7 +2,7 @@ mod inline;
 mod pipeline;
 
 use crate::capture_source::{CaptureMode, CaptureRead, CaptureSource};
-use crate::pcap_rotation::{RotatingSavefile, maybe_rotate_savefile};
+use crate::pcap_rotation::{RotatingSavefile, write_packet_to_savefile};
 use crate::runtime_config::RuntimeConfig;
 
 use netscope::protocol;
@@ -99,12 +99,17 @@ pub(crate) fn run_capture(
         pipeline_channel_capacity: config.pipeline.channel_capacity,
         link_type,
     });
+    let run_error = processing_result
+        .as_ref()
+        .err()
+        .map(ToString::to_string)
+        .or_else(|| accounting.output_errors.first().cloned());
     let summary = RunSummary::new(
         mode,
         source,
         run_start.elapsed().as_secs_f64(),
         status,
-        processing_result.as_ref().err().map(ToString::to_string),
+        run_error,
         effective_config,
         accounting,
     );
@@ -130,6 +135,42 @@ pub(crate) fn run_capture(
         .into());
     }
     Ok(())
+}
+
+fn should_export_flows(
+    output: &netscope::config::OutputConfig,
+    savefile: Option<&RotatingSavefile>,
+    capture_succeeded: bool,
+) -> bool {
+    // A successful empty capture has a valid empty snapshot. A capture that
+    // failed before it could open its first segment has no result to publish.
+    (output.export_json.is_some() || output.export_csv.is_some())
+        && (capture_succeeded || savefile.is_none_or(RotatingSavefile::has_open_segment))
+}
+
+fn export_flows(
+    output: &netscope::config::OutputConfig,
+    snapshot: &[netscope::flow::FlowSnapshot],
+    accounting: &mut RunAccounting,
+) {
+    if let Some(path) = &output.export_json {
+        match netscope::flow::write_flow_json(path, snapshot) {
+            Ok(()) => println!("  Flow export (JSON): {}", path.display()),
+            Err(err) => accounting.output_errors.push(format!(
+                "flow JSON export '{}' failed: {err}",
+                path.display()
+            )),
+        }
+    }
+    if let Some(path) = &output.export_csv {
+        match netscope::flow::write_flow_csv(path, snapshot) {
+            Ok(()) => println!("  Flow export (CSV):  {}", path.display()),
+            Err(err) => accounting.output_errors.push(format!(
+                "flow CSV export '{}' failed: {err}",
+                path.display()
+            )),
+        }
+    }
 }
 
 fn print_run_summary(summary: &RunSummary) {
@@ -342,12 +383,40 @@ fn emit_capture_ready(config: &RuntimeConfig, worker_count: Option<usize>) {
     let _ = std::io::stdout().flush();
 }
 
-fn read_packet<'a>(
+fn read_and_save_packet<'a>(
     cap: &'a mut CaptureSource,
     savefile: &mut Option<&mut RotatingSavefile>,
+    boundary_packet: &'a mut Option<(pcap::PacketHeader, Vec<u8>)>,
+    accounting: &mut RunAccounting,
+    on_dispatch_drop: impl FnOnce(&mut RunAccounting),
 ) -> Result<CaptureRead<'a>, pcap::Error> {
-    maybe_rotate_savefile(cap, savefile)
-        .inspect_err(|err| tracing::error!(error = %err, "pcap rotate error"))?;
-    cap.next_packet()
-        .inspect_err(|err| tracing::error!(error = %err, "capture error"))
+    let (read, opened) = if let Some(writer) = savefile.as_mut().filter(|w| w.needs_segment()) {
+        // Opening a segment needs the same capture handle that owns the packet.
+        // Copy only the boundary packet so libpcap can preserve the file format.
+        let packet = match cap.next_packet()? {
+            CaptureRead::Packet(packet) => {
+                boundary_packet.insert((*packet.header, packet.data.to_vec()))
+            }
+            CaptureRead::Idle => return Ok(CaptureRead::Idle),
+            CaptureRead::Eof => return Ok(CaptureRead::Eof),
+        };
+        (
+            CaptureRead::Packet(pcap::Packet::new(&packet.0, &packet.1)),
+            writer.open_next_segment(cap),
+        )
+    } else {
+        (cap.next_packet()?, Ok(()))
+    };
+    if let CaptureRead::Packet(packet) = &read {
+        let id = accounting.record_input_frame(packet.header.len as u64);
+        opened
+            .and_then(|()| write_packet_to_savefile(savefile, packet, id))
+            .inspect_err(|err| {
+                accounting
+                    .output_errors
+                    .push(format!("pcap output error: {err}"));
+                on_dispatch_drop(accounting);
+            })?;
+    }
+    Ok(read)
 }

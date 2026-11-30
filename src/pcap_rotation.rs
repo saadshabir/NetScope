@@ -1,6 +1,6 @@
 use crate::{capture_source::CaptureSource, output_paths};
 use netscope::config;
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
@@ -31,9 +31,8 @@ pub(crate) struct RotatingSavefile {
     rotation: Option<PcapRotationPolicy>,
     current_segment: u64,
     current_bytes: u64,
-    rotate_pending: bool,
     segment_paths: VecDeque<PathBuf>,
-    savefile: pcap::Savefile,
+    savefile: Option<pcap::Savefile>,
 }
 
 impl RotatingSavefile {
@@ -45,44 +44,34 @@ impl RotatingSavefile {
             return Ok(None);
         };
         let rotation = PcapRotationPolicy::from_output(output);
-        let writer = if let Some(rotation) = rotation {
-            let existing_segments = Self::collect_existing_segments(base_path);
-            let first_segment = existing_segments
-                .last()
-                .map(|(segment, _)| segment.saturating_add(1))
-                .unwrap_or(1);
-            let path = Self::segment_path(base_path, first_segment);
-            let savefile = cap.savefile(&path, true)?;
-            let mut segment_paths: VecDeque<PathBuf> = existing_segments
-                .into_iter()
-                .map(|(_, path)| path)
-                .collect();
-            segment_paths.push_back(path);
-
-            let mut writer = Self {
-                base_path: base_path.to_path_buf(),
-                rotation: Some(rotation),
-                current_segment: first_segment,
-                current_bytes: SAVEFILE_GLOBAL_HEADER_BYTES,
-                rotate_pending: false,
-                segment_paths,
-                savefile,
-            };
-            writer.prune_old_segments(rotation.max_files);
-            writer
+        let (current_segment, segment_paths, savefile) = if rotation.is_some() {
+            let existing = Self::collect_existing_segments(base_path)
+                .map_err(|err| pcap::Error::PcapError(err.to_string()))?;
+            (
+                existing.last().map_or(0, |(index, _)| *index),
+                existing.into_iter().map(|(_, path)| path).collect(),
+                None,
+            )
         } else {
-            let savefile = cap.savefile(base_path, false)?;
-            Self {
-                base_path: base_path.to_path_buf(),
-                rotation,
-                current_segment: 0,
-                current_bytes: 0,
-                rotate_pending: false,
-                segment_paths: VecDeque::new(),
-                savefile,
-            }
+            (0, VecDeque::new(), Some(cap.savefile(base_path, false)?))
         };
-        Ok(Some(writer))
+        Ok(Some(Self {
+            base_path: base_path.to_owned(),
+            rotation,
+            current_segment,
+            current_bytes: 0,
+            segment_paths,
+            savefile,
+        }))
+    }
+
+    pub(crate) fn needs_segment(&self) -> bool {
+        self.rotation
+            .is_some_and(|policy| self.savefile.is_none() || self.current_bytes >= policy.max_bytes)
+    }
+
+    pub(crate) fn has_open_segment(&self) -> bool {
+        self.savefile.is_some()
     }
 
     fn write_packet(
@@ -90,45 +79,44 @@ impl RotatingSavefile {
         packet: &pcap::Packet<'_>,
         packet_count: u64,
     ) -> Result<(), pcap::Error> {
-        self.savefile.write(packet);
-        if packet_count.is_multiple_of(SAVEFILE_FLUSH_INTERVAL_PACKETS) {
-            self.savefile.flush()?;
+        let savefile = self.savefile.as_mut().expect("segment opened before write");
+        savefile.write(packet);
+        let first_in_segment = self.current_bytes == SAVEFILE_GLOBAL_HEADER_BYTES;
+        if first_in_segment || packet_count.is_multiple_of(SAVEFILE_FLUSH_INTERVAL_PACKETS) {
+            savefile.flush()?;
         }
 
         if let Some(rotation) = self.rotation {
+            if first_in_segment {
+                self.prune_old_segments(rotation.max_files);
+            }
             self.current_bytes = self.current_bytes.saturating_add(
                 SAVEFILE_PACKET_RECORD_BYTES.saturating_add(packet.data.len() as u64),
             );
-            if self.current_bytes >= rotation.max_bytes {
-                self.rotate_pending = true;
-            }
         }
 
         Ok(())
     }
 
-    fn rotate_if_needed(&mut self, cap: &mut CaptureSource) -> Result<(), pcap::Error> {
-        let Some(rotation) = self.rotation else {
-            return Ok(());
-        };
-        if !self.rotate_pending {
-            return Ok(());
-        }
-
-        self.savefile.flush()?;
-        self.current_segment = self.current_segment.saturating_add(1);
-        let next_path = Self::segment_path(&self.base_path, self.current_segment);
-        self.savefile = cap.savefile(&next_path, true)?;
+    pub(crate) fn open_next_segment(&mut self, cap: &mut CaptureSource) -> Result<(), pcap::Error> {
+        self.flush()?;
+        let index = self
+            .current_segment
+            .checked_add(1)
+            .ok_or_else(|| pcap::Error::PcapError("PCAP segment index exhausted".into()))?;
+        let path = Self::segment_path(&self.base_path, index);
+        self.savefile = Some(cap.savefile(&path, true)?);
+        self.segment_paths.push_back(path);
+        self.current_segment = index;
         self.current_bytes = SAVEFILE_GLOBAL_HEADER_BYTES;
-        self.rotate_pending = false;
-        self.segment_paths.push_back(next_path);
-        self.prune_old_segments(rotation.max_files);
-
         Ok(())
     }
 
     fn flush(&mut self) -> Result<(), pcap::Error> {
-        self.savefile.flush()
+        if let Some(file) = &mut self.savefile {
+            file.flush()?;
+        }
+        Ok(())
     }
 
     fn segment_path(base_path: &Path, segment: u64) -> PathBuf {
@@ -148,65 +136,57 @@ impl RotatingSavefile {
         parent.join(filename)
     }
 
-    fn collect_existing_segments(base_path: &Path) -> Vec<(u64, PathBuf)> {
-        let parent = base_path.parent().unwrap_or_else(|| Path::new("."));
-        let mut segments = Vec::new();
-
-        let entries = match std::fs::read_dir(parent) {
-            Ok(entries) => entries,
-            Err(err) => {
-                tracing::debug!(
-                    path = %parent.display(),
-                    error = %err,
-                    "failed to read pcap rotation directory"
-                );
-                return segments;
-            }
-        };
-
-        for entry in entries.flatten() {
-            if !entry
-                .file_type()
-                .is_ok_and(|kind| kind.is_file() || kind.is_symlink())
-            {
-                continue;
-            }
-
-            let path = entry.path();
-            if let Some(segment) = Self::parse_segment_index(base_path, &path) {
-                segments.push((segment, path));
+    fn collect_existing_segments(base_path: &Path) -> std::io::Result<Vec<(u64, PathBuf)>> {
+        let parent = base_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let mut indices = BTreeSet::new();
+        for entry in std::fs::read_dir(parent)? {
+            if let Some(index) = Self::segment_number(base_path, &entry?.path()) {
+                indices.insert(index);
             }
         }
-
-        segments.sort_unstable_by_key(|(segment, _)| *segment);
-        segments
+        // Look up the name rotation would actually open. The filesystem resolves
+        // case aliases, and retention can never prune a differently named file.
+        let mut segments = Vec::new();
+        for index in indices {
+            let path = Self::segment_path(base_path, index);
+            let kind = match path.symlink_metadata() {
+                Ok(metadata) => metadata.file_type(),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => return Err(err),
+            };
+            if kind.is_file() || kind.is_symlink() {
+                segments.push((index, path));
+            }
+        }
+        Ok(segments)
     }
 
-    fn parse_segment_index(base_path: &Path, path: &Path) -> Option<u64> {
-        let file_name = path.file_name()?.to_string_lossy();
-        #[cfg(any(target_os = "macos", windows))]
-        let file_name = file_name.to_ascii_lowercase();
-        let stem = base_path
-            .file_stem()
-            .or_else(|| base_path.file_name())
-            .unwrap_or_else(|| OsStr::new("capture"))
-            .to_string_lossy();
-
-        #[cfg(any(target_os = "macos", windows))]
-        let stem = stem.to_ascii_lowercase();
-        let with_stem_prefix = format!("{}.", stem);
-
-        let index_str = if let Some(ext) = base_path.extension() {
-            let ext_suffix = format!(".{}", ext.to_string_lossy());
-            #[cfg(any(target_os = "macos", windows))]
-            let ext_suffix = ext_suffix.to_ascii_lowercase();
-            let without_ext = file_name.strip_suffix(&ext_suffix)?;
-            without_ext.strip_prefix(&with_stem_prefix)?
+    fn segment_number(base_path: &Path, path: &Path) -> Option<u64> {
+        let numbered = if base_path.extension().is_some() {
+            Path::new(path.file_stem()?)
         } else {
-            file_name.strip_prefix(&with_stem_prefix)?
+            path
         };
+        let index: u64 = numbered.extension()?.to_str()?.parse().ok()?;
+        (index != 0).then_some(index)
+    }
 
-        index_str.parse().ok()
+    fn is_segment_name(base_path: &Path, path: &Path) -> bool {
+        let Some(index) = Self::segment_number(base_path, path) else {
+            return false;
+        };
+        let expected = Self::segment_path(base_path, index);
+        let (Some(expected), Some(actual)) = (expected.file_name(), path.file_name()) else {
+            return false;
+        };
+        if cfg!(any(target_os = "macos", windows)) {
+            expected.eq_ignore_ascii_case(actual)
+        } else {
+            expected == actual
+        }
     }
 
     fn prune_old_segments(&mut self, max_files: usize) {
@@ -235,16 +215,6 @@ pub(crate) fn write_packet_to_savefile(
     Ok(())
 }
 
-pub(crate) fn maybe_rotate_savefile(
-    cap: &mut CaptureSource,
-    savefile: &mut Option<&mut RotatingSavefile>,
-) -> Result<(), pcap::Error> {
-    if let Some(file) = savefile.as_mut() {
-        file.rotate_if_needed(cap)?;
-    }
-    Ok(())
-}
-
 pub(crate) fn flush_savefile(
     savefile: &mut Option<&mut RotatingSavefile>,
 ) -> Result<(), pcap::Error> {
@@ -259,7 +229,12 @@ pub(crate) fn validate_segment_paths(
     reads: &[(&str, &Path)],
     outputs: &[(&str, &Path)],
 ) -> Result<(), String> {
-    let segments = RotatingSavefile::collect_existing_segments(base);
+    let segments = RotatingSavefile::collect_existing_segments(base).map_err(|err| {
+        format!(
+            "cannot enumerate rotated segments for {}: {err}",
+            base.display()
+        )
+    })?;
     let next_index = segments
         .last()
         .map_or(1, |(index, _)| index.saturating_add(1));
@@ -272,7 +247,7 @@ pub(crate) fn validate_segment_paths(
         let resolved = output_paths::resolved(path)?;
         let in_namespace = |candidate: &Path| -> Result<bool, String> {
             Ok(output_paths::same_parent(base, candidate)?
-                && RotatingSavefile::parse_segment_index(base, candidate).is_some())
+                && RotatingSavefile::is_segment_name(base, candidate))
         };
         if in_namespace(path)? || in_namespace(&resolved)? {
             return Err(format!(

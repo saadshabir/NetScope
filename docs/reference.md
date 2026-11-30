@@ -22,7 +22,7 @@ Relative paths in TOML resolve from the process's working directory, including i
 | `[web]`, `[web.tls]`, `[web.auth]` | Local dashboard, sampling, HTTPS, and HTTP Basic auth |
 | `[pipeline]` | Worker count and bounded per-worker queue capacity |
 
-The example config includes all sections and output paths. Empty path strings in TOML disable file outputs. `capture.interface` and `capture.read_pcap` are mutually exclusive. PCAP rotation requires `write_pcap` and both positive rotation settings; `capture.pcap` becomes `capture.000001.pcap`, `capture.000002.pcap`, and so on, retaining the configured number of newest segments.
+The example config includes all sections and output paths. Empty path strings in TOML disable file outputs. `capture.interface` and `capture.read_pcap` are mutually exclusive. PCAP rotation requires `write_pcap` and both positive rotation settings; `capture.pcap` becomes `capture.000001.pcap`, `capture.000002.pcap`, and so on, retaining the configured number of newest segments. A new segment opens on its first packet.
 
 Settings available only through TOML include `capture.buffer_size_mb`, `capture.immediate_mode`, the TCP-analysis switches under `[analysis]`, anomaly thresholds, dashboard sampling/tick settings, and `pipeline.channel_capacity`. CLI and TOML forms are both listed in `--help` and the example config respectively.
 
@@ -108,6 +108,8 @@ curl -fsS http://127.0.0.1:8080/metrics
 Capture metrics update on dashboard ticks and can lag behind packet processing. The Top Flows table displays DNS correlation statistics and visible TLS SNI in its Details column. Use the final run summary for reconciled accounting and unavailable-counter semantics. HTTP Basic auth and TLS apply to every endpoint when enabled.
 
 `netscope_anomaly_evidence_discards_total` exposes the four run-summary counters with `detector` and `reason` labels. Each reason matches the corresponding `anomaly_saturation` field name.
+
+`web.packet_buffer` counts retained samples. A detail request for an evicted sample receives a `packet_detail_expired` response with its packet ID.
 
 The dashboard allows up to 32 WebSocket connections. Client messages and frames are limited to 4 KiB, with 60 requests per second per connection; clients exceeding these limits disconnect. Sends time out after five seconds. When ticks are delayed or dropped, queued dashboard samples are capped at 8,192 packets and 1,024 alerts; excess samples are omitted from the dashboard. Capture accounting and file outputs are unaffected.
 

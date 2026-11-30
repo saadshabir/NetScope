@@ -210,11 +210,12 @@ Create the isolated pair. The runner builds the release binary with `cargo build
 ```bash
 sudo -v
 sudo scripts/perf/live-veth.sh up
+test "$(cat /proc/sys/net/ipv4/ip_forward)" = 0
 sudo sysctl -w net.ipv4.conf.veth-ns-rx.forwarding=0
 test "$(cat /proc/sys/net/ipv4/conf/veth-ns-rx/forwarding)" = 0
 ```
 
-Disable IPv4 forwarding on the receiver in the same network namespace before replay, and proceed only if the check succeeds. A veth pair without addresses can still forward received traffic through an existing route. Save this setting and before/after counters for all interfaces to verify that the workload stays within the pair. The [container rerun recipe](benchmarks/live-capture/linux-orbstack-2026-11-07/README.md) disables namespace-wide IPv4 forwarding at container creation.
+Use a benchmark namespace with IPv4 forwarding disabled. The runner verifies both the namespace and receiver settings at startup and records them again before each replay. A veth pair without addresses can still forward received traffic through an existing route. Save this setting and before/after counters for all interfaces to verify that the workload stays within the pair. The [container rerun recipe](benchmarks/live-capture/linux-orbstack-2026-11-07/README.md) disables namespace-wide IPv4 forwarding at container creation.
 
 Run the default matrix (at least five seconds of offered traffic per rate, five rates, three repetitions; one million packets is the per-run minimum):
 

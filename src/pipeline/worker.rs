@@ -2,7 +2,6 @@
 //! channel, and emits events to the aggregator.
 
 use crossbeam_channel::{Receiver, Sender};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::config::{AnalysisConfig, FlowConfig, WebConfig};
@@ -13,7 +12,7 @@ use crate::run_summary::PacketParseCounters;
 use crate::web::messages::{PacketSample, StoredPacket};
 
 use super::top_flows::SpaceSavingTopFlows;
-use super::{OwnedPacket, PacketBufReturner};
+use super::{OwnedPacket, PacketBufReturner, WorkerInput};
 
 /// Events a worker sends to the aggregator.
 #[derive(Debug)]
@@ -22,10 +21,7 @@ pub enum WorkerEvent {
     ShardTick(ShardTick),
     /// A sampled packet summary (for the live packet feed).
     #[cfg(feature = "dashboard")]
-    Packet(PacketSample),
-    /// A stored packet for the detail ring buffer.
-    #[cfg(feature = "dashboard")]
-    PacketStored(StoredPacket),
+    Packet(PacketSample, StoredPacket),
     /// Flows expired due to timeout or max-flow eviction.
     ExpiredFlows(Vec<ExpiredFlowEvent>),
     /// Worker is shutting down; final flow snapshot from this shard.
@@ -95,7 +91,6 @@ pub struct Worker {
     expired_flows_buf: Vec<ExpiredFlowEvent>,
     last_expire_check_ts: f64,
     offline: bool,
-    capture_watermark: Option<f64>,
     agg_send_failed: bool,
     // Per-tick accumulators
     tick_bytes: u64,
@@ -151,7 +146,6 @@ impl Worker {
             expired_flows_buf: Vec::new(),
             last_expire_check_ts: 0.0,
             offline,
-            capture_watermark: None,
             agg_send_failed: false,
             tick_bytes: 0,
             tick_packets: 0,
@@ -160,45 +154,27 @@ impl Worker {
         }
     }
 
-    pub fn run(
-        &mut self,
-        rx: Receiver<OwnedPacket>,
-        agg_tx: Sender<WorkerEvent>,
-        running: &AtomicBool,
-    ) {
-        loop {
-            // Check for pipeline shutdown
-            if !running.load(Ordering::Relaxed) {
-                // Drain remaining packets in the channel before shutting down.
-                while let Ok(mut pkt) = rx.try_recv() {
-                    self.process_packet(&pkt, &agg_tx);
-                    let owned = std::mem::take(&mut pkt.data);
-                    self.buffer_returner.release(owned);
-                }
-                break;
-            }
-
-            if self.agg_send_failed {
-                break;
-            }
-
+    pub fn run(&mut self, rx: Receiver<WorkerInput>, agg_tx: Sender<WorkerEvent>) {
+        while !self.agg_send_failed {
             let now = Instant::now();
-            if now >= self.tick_next {
-                self.expire_idle_flows(&agg_tx);
-                self.emit_tick_at(&agg_tx, now);
-                continue;
-            }
-
             match rx.recv_timeout(timeout_until_tick(now, self.tick_next)) {
-                Ok(mut pkt) => {
+                Ok(WorkerInput::Packet(pkt)) => {
                     self.process_packet(&pkt, &agg_tx);
-                    let owned = std::mem::take(&mut pkt.data);
-                    self.buffer_returner.release(owned);
+                    self.buffer_returner.release(pkt.data);
+                }
+                Ok(WorkerInput::AdvanceTime(ts)) => {
+                    self.flow_tracker.expire_at(
+                        ts,
+                        self.emit_expired_flows
+                            .then_some(&mut self.expired_flows_buf),
+                    );
+                    self.flush_expired_flows(&agg_tx);
                 }
                 Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
                     self.expire_idle_flows(&agg_tx);
                 }
-                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+                Ok(WorkerInput::Shutdown)
+                | Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
             }
 
             // Emit shard tick if interval elapsed.
@@ -229,7 +205,6 @@ impl Worker {
     }
 
     fn process_packet(&mut self, pkt: &OwnedPacket, agg_tx: &Sender<WorkerEvent>) {
-        self.capture_watermark = Some(self.capture_watermark.map_or(pkt.ts, |ts| ts.max(pkt.ts)));
         self.run_stats.processed_frames = self.run_stats.processed_frames.saturating_add(1);
         self.tick_bytes += pkt.wire_len;
         self.tick_packets += 1;
@@ -273,17 +248,15 @@ impl Worker {
                         &parsed,
                         self.web_cfg.payload_bytes,
                     );
-                    if self
-                        .send_event(agg_tx, WorkerEvent::Packet(sample))
-                        .is_err()
-                    {
-                        return;
-                    }
-                    if self
-                        .send_event(agg_tx, WorkerEvent::PacketStored(stored))
-                        .is_err()
-                    {
-                        return;
+                    // A sample and its detail are best-effort and travel together.
+                    match agg_tx.try_send(WorkerEvent::Packet(sample, stored)) {
+                        Ok(()) => {}
+                        Err(crossbeam_channel::TrySendError::Full(_)) => {
+                            tracing::trace!(shard = self.shard_id, "dropping dashboard sample");
+                        }
+                        Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
+                            self.agg_send_failed = true;
+                        }
                     }
                 }
             }
@@ -292,8 +265,8 @@ impl Worker {
             }
         }
         // Advance expiry even for malformed frames, using monotonic capture time.
-        let now = self.capture_watermark.unwrap_or(pkt.ts);
-        if now - self.last_expire_check_ts >= 1.0 {
+        let now = pkt.ts;
+        if !self.offline && now - self.last_expire_check_ts >= 1.0 {
             self.last_expire_check_ts = now;
             self.expire_at(now, agg_tx);
         }
@@ -340,15 +313,9 @@ impl Worker {
     }
 
     fn expire_idle_flows(&mut self, agg_tx: &Sender<WorkerEvent>) {
-        let now = if self.offline {
-            let Some(ts) = self.capture_watermark else {
-                return;
-            };
-            ts
-        } else {
-            unix_secs_now()
-        };
-        self.expire_at(now, agg_tx);
+        if !self.offline {
+            self.expire_at(unix_secs_now(), agg_tx);
+        }
     }
 
     fn expire_at(&mut self, now: f64, agg_tx: &Sender<WorkerEvent>) {
@@ -425,6 +392,51 @@ mod tests {
     use super::*;
 
     #[test]
+    fn live_reporting_tick_preserves_a_backlogged_flow() {
+        let pool = crate::pipeline::PacketBufPool::new(1, 64);
+        let mut worker = Worker::new(
+            0,
+            protocol::LinkType::Ethernet,
+            WorkerConfigBundle {
+                offline: false,
+                flow_cfg: FlowConfig {
+                    timeout_secs: 1.0,
+                    max_flows: 10,
+                },
+                analysis_cfg: AnalysisConfig::default(),
+                web_cfg: WebConfig::default(),
+                heavy_hitter_top_n: 0,
+                collect_final_flows: true,
+                emit_expired_flows: false,
+            },
+            pool.returner(),
+        );
+        let trace = include_bytes!("../../examples/pcaps/normal.pcap");
+        let length = u32::from_le_bytes(trace[32..36].try_into().unwrap()) as usize;
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let (events, received) = crossbeam_channel::unbounded();
+        for (id, ts) in [(1, 100.0), (2, 100.001)] {
+            tx.send(WorkerInput::Packet(OwnedPacket {
+                id,
+                ts,
+                wire_len: length as u64,
+                data: trace[40..40 + length].to_vec(),
+            }))
+            .unwrap();
+        }
+        drop(tx);
+        // The first queued packet immediately makes a report due.
+        worker.tick_next = Instant::now();
+        worker.run(rx, events);
+        let WorkerEvent::Shutdown(shutdown) = received.iter().last().unwrap() else {
+            panic!("expected final accounting");
+        };
+        assert_eq!(shutdown.stats.flows.created, 1);
+        assert_eq!(shutdown.stats.flows.expired, 0);
+        assert_eq!(shutdown.flows[0].packets_total, 2);
+    }
+
+    #[test]
     fn final_exports_are_optional_but_shutdown_accounting_is_always_present() {
         for collect_final_flows in [false, true] {
             let pool = crate::pipeline::PacketBufPool::new(1, 65535);
@@ -450,15 +462,15 @@ mod tests {
             let (pkt_tx, pkt_rx) = crossbeam_channel::unbounded();
             let (agg_tx, agg_rx) = crossbeam_channel::unbounded();
             pkt_tx
-                .send(OwnedPacket {
+                .send(WorkerInput::Packet(OwnedPacket {
                     id: 1,
                     ts: 1.0,
                     wire_len: length as u64,
                     data: trace[40..40 + length].to_vec(),
-                })
+                }))
                 .unwrap();
             drop(pkt_tx);
-            worker.run(pkt_rx, agg_tx, &AtomicBool::new(true));
+            worker.run(pkt_rx, agg_tx);
             let shutdown = agg_rx
                 .try_iter()
                 .find_map(|event| match event {
@@ -509,13 +521,15 @@ mod tests {
             worker.process_packet(&packet, &tx);
             packet.ts = 90.0;
             worker.process_packet(&packet, &tx);
-            assert_eq!(worker.capture_watermark, Some(100.0));
             worker.expire_idle_flows(&tx);
             assert_eq!(worker.flow_tracker.len(), usize::from(offline));
             if offline {
                 packet.ts = 221.0;
                 packet.data.clear();
                 worker.process_packet(&packet, &tx);
+                // Offline expiry waits for the ordered capture-thread checkpoint.
+                assert_eq!(worker.flow_tracker.len(), 1);
+                worker.expire_at(221.0, &tx);
                 assert!(worker.flow_tracker.is_empty());
             }
             let expired: Vec<_> = rx

@@ -30,7 +30,14 @@ impl<'a> UdpHeader<'a> {
                 actual: data.len(),
             });
         }
-        Ok(UdpHeader { data })
+        let header = UdpHeader { data };
+        if usize::from(header.length()) < UDP_HEADER_LEN {
+            return Err(ParseError::InvalidHeader(format!(
+                "invalid UDP length {}",
+                header.length()
+            )));
+        }
+        Ok(header)
     }
 
     /// Source port.
@@ -101,6 +108,22 @@ mod tests {
         assert_eq!(hdr.dst_port(), 49152);
         assert_eq!(hdr.length(), 28);
         assert_eq!(hdr.payload().len(), 20);
+    }
+
+    #[test]
+    fn validates_declared_minimum_even_when_payload_is_truncated() {
+        let mut bytes = [0; UDP_HEADER_LEN];
+        for len in 0..8 {
+            bytes[5] = len;
+            assert!(matches!(
+                UdpHeader::parse(&bytes),
+                Err(ParseError::InvalidHeader(_))
+            ));
+        }
+        for len in [8, 28] {
+            bytes[5] = len;
+            assert!(UdpHeader::parse(&bytes).unwrap().payload().is_empty());
+        }
     }
 
     #[test]

@@ -135,6 +135,14 @@ pub struct OwnedPacket {
     pub data: Vec<u8>,
 }
 
+/// Capture-time checkpoints share the packet FIFO so they cannot overtake earlier frames.
+#[derive(Debug)]
+pub enum WorkerInput {
+    Packet(OwnedPacket),
+    AdvanceTime(f64),
+    Shutdown,
+}
+
 /// Configuration for the pipeline.
 #[derive(Debug, Clone)]
 pub struct PipelineConfig {
@@ -178,7 +186,7 @@ pub struct PipelineConfig {
 /// packets and retrieve the aggregator.
 pub struct PipelineHandle {
     /// Per-shard senders. The capture thread picks `senders[shard]`.
-    pub senders: Vec<Sender<OwnedPacket>>,
+    pub senders: Vec<Sender<WorkerInput>>,
     /// The aggregator collects merged results from all workers.
     pub aggregator: AggregatorHandle,
     /// Shared pool for packet byte buffers.
@@ -199,18 +207,48 @@ impl PipelineHandle {
         self.senders.len()
     }
 
-    /// Signal all workers to stop (by dropping senders) and join threads.
+    /// Drain work queued before shutdown and join the threads, even if a
+    /// producer still holds a sender. Producers should finish dispatching first.
     /// The `aggregator` handle remains valid after this call for reading
     /// final snapshots.
-    pub fn shutdown(&mut self) {
-        // Drop senders so workers see channel disconnect.
-        self.senders.clear();
-        for h in self.worker_handles.drain(..) {
-            let _ = h.join();
+    pub fn shutdown(&mut self) -> std::io::Result<()> {
+        for sender in self.senders.drain(..) {
+            // A disconnected worker is already stopped. Its join result and
+            // final accounting below determine whether it finished successfully.
+            let _ = sender.send(WorkerInput::Shutdown);
         }
-        // Aggregator shuts down once all worker event senders are dropped.
-        if let Some(h) = self.aggregator_handle.take() {
-            let _ = h.join();
+        let mut errors = Vec::new();
+        for (shard, handle) in self.worker_handles.drain(..).enumerate() {
+            if handle.join().is_err() {
+                errors.push(format!("worker {shard} panicked"));
+            }
+        }
+        if let Some(handle) = self.aggregator_handle.take()
+            && handle.join().is_err()
+        {
+            errors.push("aggregator panicked".to_owned());
+        }
+        let missing = self.aggregator.missing_shards();
+        if !missing.is_empty() {
+            errors.push(format!(
+                "missing shutdown accounting from workers {missing:?}"
+            ));
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(std::io::Error::other(errors.join("; ")))
+        }
+    }
+}
+
+/// Wake the capture loop on a thread panic, including on an idle live capture.
+struct StopCaptureOnPanic(Arc<AtomicBool>);
+
+impl Drop for StopCaptureOnPanic {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            self.0.store(false, Ordering::SeqCst);
         }
     }
 }
@@ -250,7 +288,7 @@ pub fn spawn(
     );
 
     // Aggregator channel: all workers send events here.
-    let (agg_tx, agg_rx) = crossbeam_channel::unbounded::<WorkerEvent>();
+    let (agg_tx, agg_rx) = bounded::<WorkerEvent>(config.channel_capacity);
 
     // Spawn workers.
     let mut senders = Vec::with_capacity(num_workers);
@@ -262,11 +300,11 @@ pub fn spawn(
     let emit_expired_flows = output_sinks.emit_expired_flows();
 
     for shard_id in 0..num_workers {
-        let (pkt_tx, pkt_rx) = bounded::<OwnedPacket>(config.channel_capacity);
+        let (pkt_tx, pkt_rx) = bounded::<WorkerInput>(config.channel_capacity);
         senders.push(pkt_tx);
 
         let agg_tx = agg_tx.clone();
-        let running = running.clone();
+        let worker_guard = StopCaptureOnPanic(running.clone());
         let mut flow_cfg = config.flow.clone();
         flow_cfg.max_flows = flow_limit_for_shard(config.flow.max_flows, num_workers, shard_id);
         let analysis_cfg = config.analysis.clone();
@@ -276,11 +314,11 @@ pub fn spawn(
         let buffer_returner = buffer_returner.clone();
         let link_type = config.link_type;
         let offline = config.offline;
-        let running_for_worker = running.clone();
 
         let handle = match thread::Builder::new()
             .name(format!("ns-worker-{}", shard_id))
             .spawn(move || {
+                let _guard = worker_guard;
                 let mut w = worker::Worker::new(
                     shard_id,
                     link_type,
@@ -295,10 +333,11 @@ pub fn spawn(
                     },
                     buffer_returner,
                 );
-                w.run(pkt_rx, agg_tx, &running_for_worker);
+                w.run(pkt_rx, agg_tx);
             }) {
             Ok(handle) => handle,
             Err(err) => {
+                drop(agg_rx);
                 running.store(false, Ordering::SeqCst);
                 senders.clear();
                 for h in worker_handles.drain(..) {
@@ -347,6 +386,7 @@ pub fn spawn(
         match thread::Builder::new()
             .name("ns-aggregator".into())
             .spawn(move || {
+                let _guard = StopCaptureOnPanic(running_for_aggregator.clone());
                 let run_cfg = aggregator::AggregatorRunConfig {
                     #[cfg(feature = "dashboard")]
                     web_event_tx,
@@ -419,6 +459,87 @@ pub fn resolve_num_workers(configured: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::{KernelPcapStats, flow_limit_for_shard, resolve_num_workers_for_flow_budget};
+
+    #[test]
+    fn shutdown_drains_queued_frames_with_a_sender_clone_still_alive() {
+        use super::*;
+        let config = PipelineConfig {
+            offline: true,
+            num_workers: 1,
+            channel_capacity: 1,
+            buffer_pool_capacity: 1,
+            packet_buf_size: 64,
+            flow: FlowConfig {
+                timeout_secs: 1.0,
+                max_flows: 1,
+            },
+            analysis: AnalysisConfig::default(),
+            stats: StatsConfig::default(),
+            web: WebConfig::default(),
+            heavy_hitter_top_n: 0,
+            collect_final_flows: false,
+            alerts_jsonl: None,
+            expired_flows_jsonl: None,
+            expired_flows_csv: None,
+            kernel_stats: Arc::new(KernelPcapStats::new()),
+            link_type: LinkType::Ethernet,
+        };
+        let running = Arc::new(AtomicBool::new(true));
+        let mut handle = spawn(
+            config,
+            running.clone(),
+            #[cfg(feature = "dashboard")]
+            None,
+        )
+        .unwrap();
+        let producer = handle.senders[0].clone();
+        producer
+            .send(WorkerInput::Packet(OwnedPacket {
+                id: 1,
+                ts: 1.0,
+                wire_len: 0,
+                data: Vec::new(),
+            }))
+            .unwrap();
+        running.store(false, Ordering::SeqCst);
+        let (tx, rx) = bounded(1);
+        let thread = thread::spawn(move || {
+            handle.shutdown().unwrap();
+            tx.send(handle.aggregator.worker_stats().processed_frames)
+                .unwrap();
+        });
+        let completed = rx.recv_timeout(std::time::Duration::from_secs(3));
+        drop(producer);
+        thread.join().unwrap();
+        assert_eq!(completed.unwrap(), 1);
+    }
+
+    #[test]
+    fn shutdown_reports_panics_and_missing_accounting() {
+        use super::*;
+        let running = Arc::new(AtomicBool::new(true));
+        let guard = StopCaptureOnPanic(running.clone());
+        let mut handle = PipelineHandle {
+            senders: vec![],
+            aggregator: AggregatorHandle::new(2),
+            buffer_pool: PacketBufPool::new(1, 64),
+            stats: Arc::new(PipelineStats::new()),
+            kernel_stats: Arc::new(KernelPcapStats::new()),
+            worker_handles: vec![
+                thread::spawn(|| {}),
+                thread::spawn(move || {
+                    let _guard = guard;
+                    panic!("test worker panic");
+                }),
+            ],
+            aggregator_handle: Some(thread::spawn(|| panic!("test aggregator panic"))),
+        };
+        let error = handle.shutdown().unwrap_err().to_string();
+        assert!(error.contains("worker 1 panicked"));
+        assert!(error.contains("aggregator panicked"));
+        assert!(error.contains("missing shutdown accounting from workers [0, 1]"));
+        assert!(!running.load(Ordering::SeqCst));
+    }
 
     #[test]
     fn flow_budget_is_partitioned_without_exceeding_the_global_limit() {
