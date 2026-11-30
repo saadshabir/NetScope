@@ -18,11 +18,11 @@ flowchart LR
     AGG --> WEB
 ```
 
-Inline mode owns one flow table and one global anomaly detector. Pipeline mode routes both directions of a flow to the same worker, then merges worker summaries at shutdown. Offline reads block when queues fill, so file input is processed with backpressure. Live capture dispatch remains nonblocking; queue-full frames are counted as application dispatch drops. A capture PCAP is written before pipeline dispatch and can therefore contain frames absent from worker-side flows.
+Inline mode owns one flow table and one global anomaly detector. Pipeline mode routes both directions of a flow to the same worker, then merges worker summaries at shutdown. Offline reads block when queues fill, so file input is processed with backpressure. Live capture dispatch remains nonblocking; queue-full frames are counted as application dispatch drops. A capture PCAP is written before pipeline dispatch and can therefore contain frames absent from worker-side flows. Workers wait for space in the bounded aggregator queue when publishing expired flows or shutdown accounting. They drop a dashboard sample and its detail together when the queue is full.
 
-`flow.max_flows` is a total pipeline budget split among workers. A busy shard may evict flows while another has spare quota, and capacity is enforced before every new-flow insertion. A bounded second-chance clock evicts flows when a shard fills; timeout cleanup is separate and runs at most once per capture-time second. If the budget is below the requested worker count, NetScope reduces the active worker count so each shard receives a positive quota.
+`flow.max_flows` is a total pipeline budget split among workers. A busy shard may evict flows while another has spare quota, and capacity is enforced before every new-flow insertion. A bounded second-chance clock evicts flows when a shard fills. Reusing a tuple after its inactivity timeout starts a new flow. If the budget is below the requested worker count, NetScope reduces the active worker count so each shard receives a positive quota.
 
-Both inline and pipeline offline expiry use a monotonic capture-time watermark. Idle worker ticks keep that watermark and do not compare historical packets with today's wall clock. Flow timestamps retain the earliest and latest observations, including out-of-order packets and captures spanning more than 50 days. Live workers also expire idle flows against wall time. To disable timeout removal in either mode, use `--flow-timeout-s 0`; the flow budget still applies.
+Offline capture uses the latest timestamp seen anywhere in the input. The reader queues expiry checks in packet order for every shard at one-second capture-time intervals and once more at the final timestamp. Flow timestamps retain the earliest and latest observations, including out-of-order packets and captures spanning more than 50 days. Live workers also expire idle flows against wall time. To disable timeout removal in either mode, use `--flow-timeout-s 0`; the flow budget still applies.
 
 Pipeline mode rejects enabled anomaly detection before opening the source. The router hashes the full canonical flow tuple, so sources targeting one destination may reach different shards; per-worker thresholds would change the detector's meaning.
 
@@ -73,8 +73,7 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 cargo build --locked --release
 python3 scripts/generate_examples.py --check
-python3 scripts/perf/test_workloads.py
-python3 scripts/perf/test_live_capture.py
+python3 -m unittest discover -s scripts/perf
 ```
 
 Add coverage for observable behavior or a concrete regression risk. Keep long performance runs and privileged live replay outside ordinary CI.

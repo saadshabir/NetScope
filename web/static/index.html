@@ -618,6 +618,11 @@ function connect() {
         }
         scheduleRender();
         break;
+      case 'packet_detail_expired':
+        if (msg.id === selectedPacketId && ui.detailEmpty) {
+          ui.detailEmpty.textContent = 'This packet is no longer in the detail buffer.';
+        }
+        break;
       case 'packet_detail':
         handlePacketDetail(msg);
         break;

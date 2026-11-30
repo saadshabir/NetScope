@@ -140,6 +140,21 @@ def counter_delta(before: dict[str, Any], after: dict[str, Any], direction: str,
     return last - first
 
 
+def verify_forwarding_disabled(receiver: str) -> dict[str, int]:
+    paths = {
+        "ip_forward": Path("/proc/sys/net/ipv4/ip_forward"),
+        "receiver_forwarding": Path("/proc/sys/net/ipv4/conf") / receiver / "forwarding",
+    }
+    for path in paths.values():
+        try:
+            value = path.read_text().strip()
+        except OSError as error:
+            raise RuntimeError(f"cannot verify forwarding at {path}: {error}") from error
+        if value != "0":
+            raise RuntimeError(f"expected disabled forwarding at {path}, read {value!r}")
+    return {name: 0 for name in paths}
+
+
 def check_linux_environment(args: argparse.Namespace) -> list[str]:
     if platform.system() != "Linux":
         raise RuntimeError("the isolated veth live runner requires Linux; use the manual runbook on macOS")
@@ -170,6 +185,7 @@ def check_linux_environment(args: argparse.Namespace) -> list[str]:
         raise RuntimeError("sender and capture interfaces are not verified peers of the same veth pair")
     if str(tx_state.get("address") or "").lower() != "02:00:00:00:00:02" or str(rx_state.get("address") or "").lower() != "02:00:00:00:00:01":
         raise RuntimeError("veth MAC addresses do not match the isolated pair created by live-veth.sh")
+    verify_forwarding_disabled(args.capture_interface)
     return ["sudo", "-n"] if os.geteuid() != 0 else []
 
 
@@ -886,6 +902,7 @@ def run_one(
         app_reader.start()
         record["readiness"] = wait_for_ready(app_process, app_lines, args.ready_timeout, expected_ready)
 
+        record["ipv4_forwarding"] = verify_forwarding_disabled(args.capture_interface)
         replay_command = record["commands"]["tcpreplay"]
         replay_start = time.monotonic()
         replay_process = subprocess.Popen(

@@ -510,3 +510,182 @@ fn write_pcap_rotation_prunes_previous_run_segments_inline() {
 fn write_pcap_rotation_prunes_previous_run_segments_pipeline() {
     run_rotation_retention_restart_test(true);
 }
+
+#[test]
+fn rotation_at_eof_and_empty_restarts_preserve_captures() {
+    for pipeline in [false, true] {
+        let dir = unique_temp_dir("rotation-eof");
+        let input = dir.join("input.pcap");
+        let packet = make_tcp_ethernet_packet(65_466);
+        write_test_pcap(&input, 1, &packet, 16); // last record crosses 1 MiB
+        let original = std::fs::read(&input).unwrap();
+        for name in [
+            "capture.2025.pcap",
+            "capture.0000001.pcap",
+            "capture.000000.pcap",
+        ] {
+            std::fs::write(dir.join(name), b"unrelated").unwrap();
+        }
+        let run = || {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_netscope"));
+            cmd.current_dir(&dir).args([
+                "--read-pcap",
+                "input.pcap",
+                "--quiet",
+                "--write-pcap",
+                "capture.pcap",
+                "--write-pcap-rotate-mb",
+                "1",
+                "--write-pcap-max-files",
+                "1",
+                "--export-json",
+                "flows.json",
+            ]);
+            if pipeline {
+                cmd.args(["--pipeline", "--workers", "2"]);
+            }
+            let output = cmd.output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        for index in 1..=2 {
+            run();
+            let segment = dir.join(format!("capture.{index:06}.pcap"));
+            assert_eq!(std::fs::read(segment).unwrap(), original);
+        }
+        write_test_pcap(&input, 1, &packet, 0);
+        run();
+        let flows: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join("flows.json")).unwrap()).unwrap();
+        assert_eq!(flows, serde_json::json!([]));
+        assert!(!dir.join("capture.000001.pcap").exists());
+        assert!(!dir.join("capture.000003.pcap").exists());
+        assert_eq!(
+            std::fs::read(dir.join("capture.000002.pcap")).unwrap(),
+            original
+        );
+        for name in [
+            "capture.2025.pcap",
+            "capture.0000001.pcap",
+            "capture.000000.pcap",
+        ] {
+            assert_eq!(std::fs::read(dir.join(name)).unwrap(), b"unrelated");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[test]
+fn failed_segment_open_accounts_for_the_frame_and_preserves_prior_results() {
+    for pipeline in [false, true] {
+        for (blocked_segment, processed) in [(1, 0u64), (2, 16)] {
+            let dir = unique_temp_dir("rotation-failure");
+            let packet = make_tcp_ethernet_packet(65_466);
+            write_test_pcap(&dir.join("input.pcap"), 1, &packet, 20);
+            std::fs::create_dir(dir.join(format!("capture.{blocked_segment:06}.pcap"))).unwrap();
+            for export in ["flows.json", "flows.csv"] {
+                std::fs::write(dir.join(export), b"previous export").unwrap();
+            }
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_netscope"));
+            cmd.current_dir(&dir).args([
+                "--read-pcap",
+                "input.pcap",
+                "--quiet",
+                "--write-pcap",
+                "capture.pcap",
+                "--write-pcap-rotate-mb",
+                "1",
+                "--write-pcap-max-files",
+                "1",
+                "--export-json",
+                "flows.json",
+                "--export-csv",
+                "flows.csv",
+                "--summary-json",
+                "summary.json",
+            ]);
+            if pipeline {
+                cmd.args(["--pipeline", "--workers", "2"]);
+            }
+            assert!(!cmd.output().unwrap().status.success());
+            let summary: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(dir.join("summary.json")).unwrap()).unwrap();
+            assert_eq!(summary["status"], "failed");
+            assert_eq!(summary["frames_read"], processed + 1);
+            assert_eq!(
+                summary["input_wire_bytes"],
+                (processed + 1) * packet.len() as u64
+            );
+            assert_eq!(summary["packets_parsed"], processed);
+            assert_eq!(summary["output_errors"].as_array().unwrap().len(), 1);
+            assert!(
+                summary["output_errors"][0]
+                    .as_str()
+                    .unwrap()
+                    .contains("pcap")
+            );
+            if pipeline {
+                assert_eq!(summary["dispatch_drops"], 1);
+                assert_eq!(summary["dispatched_frames"], processed);
+                assert_eq!(summary["worker_processed_frames"], processed);
+                assert_eq!(summary["worker_failures"], 0);
+            }
+            let json = std::fs::read(dir.join("flows.json")).unwrap();
+            let csv = std::fs::read_to_string(dir.join("flows.csv")).unwrap();
+            if processed == 0 {
+                assert_eq!(json, b"previous export");
+                assert_eq!(csv, "previous export");
+            } else {
+                let flows: serde_json::Value = serde_json::from_slice(&json).unwrap();
+                assert_eq!(flows[0]["packets_total"], processed);
+                assert_eq!(csv.lines().count(), 2);
+            }
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+}
+
+#[test]
+fn rotation_restart_uses_the_directorys_case_rules() {
+    let dir = unique_temp_dir("rotation-case");
+    let original = dir.join("Capture.000001.pcap");
+    std::fs::write(&original, b"previous capture").unwrap();
+    let case_insensitive = dir.join("capture.000001.pcap").exists();
+    write_test_pcap(&dir.join("input.pcap"), 1, &make_tcp_ethernet_packet(0), 1);
+    let run = || {
+        let output = Command::new(env!("CARGO_BIN_EXE_netscope"))
+            .current_dir(&dir)
+            .args([
+                "--read-pcap",
+                "input.pcap",
+                "--quiet",
+                "--write-pcap",
+                "capture.pcap",
+                "--write-pcap-rotate-mb",
+                "1",
+                "--write-pcap-max-files",
+                "1",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    run();
+    if case_insensitive {
+        assert!(!original.exists());
+        assert!(dir.join("capture.000002.pcap").exists());
+    } else {
+        assert!(dir.join("capture.000001.pcap").exists());
+        run();
+        assert!(dir.join("capture.000002.pcap").exists());
+        assert_eq!(std::fs::read(original).unwrap(), b"previous capture");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}

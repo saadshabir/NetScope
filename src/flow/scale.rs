@@ -15,7 +15,7 @@ pub(crate) struct ScaleFlowEntry {
     tcp_state: u8,
     client: u8,
     pub(crate) referenced: bool,
-    _pad: [u8; 4],
+    web_interval: u32,
 }
 
 const SCALE_TCP_STATE_NONE: u8 = 7;
@@ -39,7 +39,26 @@ impl ScaleFlowEntry {
             tcp_state: Self::encode_tcp_state(tcp_state),
             client: Self::encode_client(None),
             referenced: false,
-            _pad: [0; 4],
+            web_interval: 0,
+        }
+    }
+
+    pub(crate) fn reset_web_interval(&mut self, interval: u32) {
+        self.web_interval = interval;
+        self.web_report_total = self.total_bytes();
+    }
+
+    pub(crate) fn begin_web_interval(&mut self, interval: u32) {
+        if self.web_interval != interval {
+            self.reset_web_interval(interval);
+        }
+    }
+
+    pub(crate) fn interval_bytes(&self, interval: u32) -> u64 {
+        if self.web_interval == interval {
+            self.total_bytes().saturating_sub(self.web_report_total)
+        } else {
+            0
         }
     }
 
@@ -95,18 +114,8 @@ impl ScaleFlowEntry {
     }
 
     #[inline]
-    pub(crate) fn web_delta(&self) -> u64 {
-        self.total_bytes().saturating_sub(self.web_report_total)
-    }
-
-    #[inline]
     pub(crate) fn mark_stats_reported(&mut self) {
         self.stats_report_total = self.total_bytes();
-    }
-
-    #[inline]
-    pub(crate) fn mark_web_reported(&mut self) {
-        self.web_report_total = self.total_bytes();
     }
 
     #[inline]

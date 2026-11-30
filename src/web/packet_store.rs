@@ -2,60 +2,34 @@
 
 use super::messages::StoredPacket;
 
-/// A bounded packet store keyed by capture-wide packet id.
-///
-/// Internally this uses a fixed-size slot array keyed by `id % capacity`
-/// with id validation on read, giving O(1) insert/lookup while still
-/// tolerating out-of-order arrivals within the active id window.
+use std::collections::BTreeMap;
+
+/// Retain the newest sampled packet IDs, even when shards deliver them out of order.
 #[derive(Debug)]
 pub struct PacketStore {
-    slots: Vec<Option<StoredPacket>>,
+    packets: BTreeMap<u64, StoredPacket>,
     capacity: usize,
-    max_seen_id: Option<u64>,
 }
 
 impl PacketStore {
     pub fn new(capacity: usize) -> Self {
-        PacketStore {
-            slots: vec![None; capacity],
+        Self {
+            packets: BTreeMap::new(),
             capacity,
-            max_seen_id: None,
         }
     }
 
-    /// Push a packet into the store.
-    pub fn push(&mut self, pkt: StoredPacket) {
-        if self.capacity == 0 {
-            return;
+    pub fn push(&mut self, packet: StoredPacket) {
+        if self.capacity > 0 {
+            self.packets.insert(packet.id, packet);
+            if self.packets.len() > self.capacity {
+                self.packets.pop_first();
+            }
         }
-
-        let current_max = self.max_seen_id.unwrap_or(pkt.id);
-        let window_start = current_max.saturating_sub((self.capacity as u64).saturating_sub(1));
-
-        // Ignore packets that are already outside the active window anchored
-        // at the newest id observed so far.
-        if self.max_seen_id.is_some() && pkt.id < window_start {
-            return;
-        }
-
-        self.max_seen_id = Some(current_max.max(pkt.id));
-        let idx = (pkt.id % self.capacity as u64) as usize;
-        self.slots[idx] = Some(pkt);
     }
 
-    /// Look up a packet by its capture-wide `id`.
     pub fn get(&self, id: u64) -> Option<&StoredPacket> {
-        let max_seen_id = self.max_seen_id?;
-        let window_start = max_seen_id.saturating_sub((self.capacity as u64).saturating_sub(1));
-        if id < window_start {
-            return None;
-        }
-
-        let idx = (id % self.capacity as u64) as usize;
-        match self.slots[idx].as_ref() {
-            Some(pkt) if pkt.id == id => Some(pkt),
-            _ => None,
-        }
+        self.packets.get(&id)
     }
 }
 
@@ -70,6 +44,18 @@ mod tests {
             layers: Vec::new(),
             hex_dump: String::new(),
         }
+    }
+
+    #[test]
+    fn sparse_ids_use_one_slot_per_sample() {
+        let mut store = PacketStore::new(3);
+        for id in [100, 700, 400, 10, 900] {
+            store.push(pkt(id));
+        }
+        for id in [400, 700, 900] {
+            assert!(store.get(id).is_some());
+        }
+        assert!(store.get(100).is_none());
     }
 
     #[test]

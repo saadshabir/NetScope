@@ -1,12 +1,14 @@
-use super::{emit_capture_ready, read_packet};
+use super::{emit_capture_ready, read_and_save_packet};
 use crate::capture_source::{CaptureMode, CaptureRead, CaptureSource, packet_timestamp};
-use crate::pcap_rotation::{RotatingSavefile, flush_savefile, write_packet_to_savefile};
+use crate::pcap_rotation::{RotatingSavefile, flush_savefile};
 use crate::runtime_config::RuntimeConfig;
 
+#[cfg(test)]
+use netscope::flow;
 use netscope::run_summary::RunAccounting;
 #[cfg(feature = "dashboard")]
 use netscope::web;
-use netscope::{flow, pipeline, protocol};
+use netscope::{pipeline, protocol};
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -15,28 +17,18 @@ use std::time::Instant;
 struct PipelinePacketDispatcher<'a> {
     capture_mode: CaptureMode,
     link_type: protocol::LinkType,
-    senders: &'a [crossbeam_channel::Sender<pipeline::OwnedPacket>],
+    senders: &'a [crossbeam_channel::Sender<pipeline::WorkerInput>],
     buffer_pool: &'a pipeline::PacketBufPool,
     stats: &'a pipeline::PipelineStats,
 }
 
 impl PipelinePacketDispatcher<'_> {
-    fn write_and_dispatch(
+    fn dispatch(
         &self,
         packet: &pcap::Packet<'_>,
-        packet_count: u64,
-        savefile: &mut Option<&mut RotatingSavefile>,
         accounting: &mut RunAccounting,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        if let Err(err) = write_packet_to_savefile(savefile, packet, packet_count) {
-            tracing::error!(error = %err, "pcap write error");
-            accounting
-                .output_errors
-                .push(format!("pcap write error: {err}"));
-            self.record_dispatch_drop(accounting);
-            return Err(Box::new(err));
-        }
-
+        let packet_count = accounting.frames_read;
         let wire_len = packet.header.len as u64;
         let shard = pipeline::router::shard_for_packet_with_linktype(
             packet.data,
@@ -45,18 +37,16 @@ impl PipelinePacketDispatcher<'_> {
         );
         let mut buf = self.buffer_pool.acquire();
         buf.extend_from_slice(packet.data);
-        let owned = pipeline::OwnedPacket {
+        let input = pipeline::WorkerInput::Packet(pipeline::OwnedPacket {
             id: packet_count,
             ts: packet_timestamp(packet),
             wire_len,
             data: buf,
-        };
+        });
 
         match self.capture_mode {
             CaptureMode::Offline => {
-                if let Err(err) = self.senders[shard].send(owned) {
-                    let dropped = err.0;
-                    self.buffer_pool.release(dropped.data);
+                if self.senders[shard].send(input).is_err() {
                     self.record_dispatch_drop(accounting);
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::BrokenPipe,
@@ -70,19 +60,20 @@ impl PipelinePacketDispatcher<'_> {
                 accounting.dispatched_frames =
                     Some(accounting.dispatched_frames.unwrap_or(0).saturating_add(1));
             }
-            CaptureMode::Live => match self.senders[shard].try_send(owned) {
+            CaptureMode::Live => match self.senders[shard].try_send(input) {
                 Ok(_) => {
                     accounting.dispatched_frames =
                         Some(accounting.dispatched_frames.unwrap_or(0).saturating_add(1));
                 }
-                Err(crossbeam_channel::TrySendError::Full(dropped)) => {
+                Err(crossbeam_channel::TrySendError::Full(input)) => {
                     self.record_dispatch_drop(accounting);
-                    self.buffer_pool.release(dropped.data);
+                    if let pipeline::WorkerInput::Packet(dropped) = input {
+                        self.buffer_pool.release(dropped.data);
+                    }
                     tracing::trace!(shard, "worker channel full, dropping live packet");
                 }
-                Err(crossbeam_channel::TrySendError::Disconnected(dropped)) => {
+                Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
                     self.record_dispatch_drop(accounting);
-                    self.buffer_pool.release(dropped.data);
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::BrokenPipe,
                         format!("pipeline worker {} stopped during live capture", shard),
@@ -177,21 +168,33 @@ pub(super) fn run_capture_pipeline(
     let mut stats_last = Instant::now();
     let mut live_stats_poll_last = cap.start_live_stats_poll();
 
+    let mut watermark: Option<f64> = None;
+    let mut last_checkpoint = 0.0;
+    let mut boundary_packet = None;
     let capture_result = (|| -> Result<(), Box<dyn std::error::Error>> {
         while running.load(Ordering::SeqCst) {
             if config.run.count > 0 && accounting.frames_read >= config.run.count {
                 break;
             }
 
-            match read_packet(cap, &mut savefile)? {
+            match read_and_save_packet(
+                cap,
+                &mut savefile,
+                &mut boundary_packet,
+                accounting,
+                |accounting| dispatcher.record_dispatch_drop(accounting),
+            )? {
                 CaptureRead::Packet(packet) => {
-                    let packet_count = accounting.record_input_frame(packet.header.len as u64);
-                    dispatcher.write_and_dispatch(
-                        &packet,
-                        packet_count,
-                        &mut savefile,
-                        accounting,
-                    )?;
+                    dispatcher.dispatch(&packet, accounting)?;
+                    if capture_mode == CaptureMode::Offline {
+                        let timestamp = packet_timestamp(&packet);
+                        let now = watermark.map_or(timestamp, |ts| ts.max(timestamp));
+                        watermark = Some(now);
+                        if now - last_checkpoint >= 1.0 {
+                            advance_workers(&pipe.senders, now)?;
+                            last_checkpoint = now;
+                        }
+                    }
                 }
                 CaptureRead::Idle => {}
                 CaptureRead::Eof => break,
@@ -241,28 +244,29 @@ pub(super) fn run_capture_pipeline(
         Ok(())
     })();
 
-    let flush_result = flush_savefile(&mut savefile);
-    if let Err(err) = &flush_result {
+    let export_flows =
+        super::should_export_flows(&config.output, savefile.as_deref(), capture_result.is_ok());
+    let mut run_errors = Vec::new();
+    if let Err(err) = capture_result {
+        run_errors.push(err.to_string());
+    }
+    if let Err(err) = flush_savefile(&mut savefile) {
         accounting
             .output_errors
             .push(format!("pcap flush error: {err}"));
     }
-    let capture_result = match (capture_result, flush_result) {
-        (Err(capture_err), Err(flush_err)) => Err(std::io::Error::other(format!(
-            "{}; pcap flush error: {}",
-            capture_err, flush_err
-        ))
-        .into()),
-        (Err(err), Ok(())) => Err(err),
-        (Ok(()), Err(err)) => Err(Box::new(err) as Box<dyn std::error::Error>),
-        (Ok(()), Ok(())) => Ok(()),
-    };
 
-    // Always shut down worker/aggregator threads before returning, including
-    // capture/savefile error paths.
-    pipe.shutdown();
+    if let Some(now) = watermark
+        && let Err(err) = advance_workers(&pipe.senders, now)
+    {
+        run_errors.push(err.to_string());
+    }
+    let shutdown = pipe.shutdown();
+    let complete_shards = shutdown.is_ok();
+    if let Err(err) = shutdown {
+        run_errors.push(err.to_string());
+    }
     let worker_stats = pipe.aggregator.worker_stats();
-    accounting.dispatched_frames = Some(accounting.dispatched_frames.unwrap_or(0));
     accounting.dispatch_drops = Some(pipe.stats.dispatch_drops_total());
     accounting.worker_processed_frames = Some(worker_stats.processed_frames);
     accounting.worker_failures = Some(
@@ -286,43 +290,44 @@ pub(super) fn run_capture_pipeline(
         .output_errors
         .extend(pipe.aggregator.output_errors());
 
-    // Export flows from aggregated shard snapshots (shutdown() joins all
-    // worker threads, so snapshots are guaranteed to be present).
-    if config.output.export_json.is_some() || config.output.export_csv.is_some() {
-        let snapshot = pipe.aggregator.take_final_snapshots();
-        if let Some(path) = &config.output.export_json {
-            if let Err(err) = flow::write_flow_json(path.as_ref(), &snapshot) {
-                accounting.output_errors.push(format!(
-                    "flow JSON export '{}' failed: {err}",
-                    path.display()
-                ));
-                return Err(err);
-            }
-            println!("  Flow export (JSON): {}", path.display());
-        }
-        if let Some(path) = &config.output.export_csv {
-            if let Err(err) = flow::write_flow_csv(path.as_ref(), &snapshot) {
-                accounting.output_errors.push(format!(
-                    "flow CSV export '{}' failed: {err}",
-                    path.display()
-                ));
-                return Err(err);
-            }
-            println!("  Flow export (CSV):  {}", path.display());
-        }
+    if let Some(count) = accounting.worker_failures
+        && count != 0
+    {
+        run_errors.push(format!(
+            "{count} dispatched frames missing from worker accounting"
+        ));
     }
-
+    if complete_shards && accounting.worker_failures == Some(0) && export_flows {
+        super::export_flows(
+            &config.output,
+            &pipe.aggregator.take_final_snapshots(),
+            accounting,
+        );
+    }
     if let Some(err) = pipe.aggregator.take_fatal_error() {
-        return match capture_result {
-            Ok(()) => Err(std::io::Error::other(err).into()),
-            Err(capture_err) => Err(std::io::Error::other(format!(
-                "pipeline error: {}; capture error: {}",
-                err, capture_err
-            ))
-            .into()),
-        };
+        run_errors.push(err);
     }
-    capture_result
+    if run_errors.is_empty() {
+        Ok(())
+    } else {
+        Err(std::io::Error::other(run_errors.join("; ")).into())
+    }
+}
+
+fn advance_workers(
+    senders: &[crossbeam_channel::Sender<pipeline::WorkerInput>],
+    ts: f64,
+) -> std::io::Result<()> {
+    for (shard, sender) in senders.iter().enumerate() {
+        sender
+            .send(pipeline::WorkerInput::AdvanceTime(ts))
+            .map_err(|_| {
+                std::io::Error::other(format!(
+                    "worker {shard} disconnected before capture-time checkpoint"
+                ))
+            })?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -457,22 +462,15 @@ mod tests {
             let mut output = RotatingSavefile::open(&mut capture, &output_config)
                 .expect("capture output should open")
                 .expect("capture output is configured");
-            let packet = match capture.next_packet().expect("input packet should read") {
-                CaptureRead::Packet(packet) => packet,
-                CaptureRead::Idle | CaptureRead::Eof => {
-                    panic!("input pcap should contain one packet")
-                }
-            };
-
             let (sender, receiver) = bounded(1);
             let queued_packet = test_tcp_ethernet_packet(1, 2);
             sender
-                .send(pipeline::OwnedPacket {
+                .send(pipeline::WorkerInput::Packet(pipeline::OwnedPacket {
                     id: 0,
                     ts: 0.0,
                     wire_len: queued_packet.len() as u64,
                     data: queued_packet.clone(),
-                })
+                }))
                 .expect("queue should accept its first packet");
             let senders = [sender];
             let buffer_pool = pipeline::PacketBufPool::new(1, 64);
@@ -485,15 +483,25 @@ mod tests {
                 stats: &stats,
             };
             let mut accounting = RunAccounting {
-                frames_read: 1,
                 dispatched_frames: Some(0),
                 dispatch_drops: Some(0),
                 ..RunAccounting::default()
             };
             let mut savefile = Some(&mut output);
+            let mut boundary_packet = None;
+            let CaptureRead::Packet(packet) = read_and_save_packet(
+                &mut capture,
+                &mut savefile,
+                &mut boundary_packet,
+                &mut accounting,
+                |accounting| dispatcher.record_dispatch_drop(accounting),
+            )
+            .unwrap() else {
+                panic!("expected an input packet")
+            };
 
             dispatcher
-                .write_and_dispatch(&packet, 1, &mut savefile, &mut accounting)
+                .dispatch(&packet, &mut accounting)
                 .expect("a full live queue should count a drop without failing capture");
 
             assert_eq!(accounting.frames_read, 1);
@@ -508,6 +516,9 @@ mod tests {
             let accepted = receiver
                 .try_recv()
                 .expect("original queued packet should remain");
+            let pipeline::WorkerInput::Packet(accepted) = accepted else {
+                panic!("expected packet")
+            };
             assert_eq!(accepted.data, queued_packet);
             assert!(
                 receiver.try_recv().is_err(),

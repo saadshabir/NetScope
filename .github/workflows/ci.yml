@@ -22,8 +22,7 @@ jobs:
 
       - name: Verify benchmark inputs and live-run classification
         run: |
-          python3 scripts/perf/test_workloads.py
-          python3 scripts/perf/test_live_capture.py
+          python3 -m unittest discover -s scripts/perf
 
       - name: Install system deps
         run: sudo apt-get update && sudo apt-get install -y libpcap-dev

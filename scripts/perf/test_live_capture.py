@@ -8,7 +8,7 @@ from argparse import Namespace
 from pathlib import Path
 from unittest.mock import patch
 
-from live_capture import check_linux_environment, classify_run, pcap_records_and_tcp_sequences, write_report
+from live_capture import check_linux_environment, classify_run, pcap_records_and_tcp_sequences, verify_forwarding_disabled, write_report
 from run_offline import time_adapter
 from workloads import generate_workload
 
@@ -61,9 +61,16 @@ class LinuxEnvironmentTests(unittest.TestCase):
                  patch("live_capture.shutil.which", side_effect=lambda name: name), \
                  patch("live_capture.Path.is_file", return_value=True), \
                  patch("live_capture.command_output", return_value=version), \
+                 patch("live_capture.Path.read_text", return_value="0\n"), \
                  patch("live_capture.os.geteuid", return_value=0), \
                  patch("live_capture.interface_stats", side_effect=lambda name: states[name]):
                 self.assertEqual(check_linux_environment(Namespace(tx_interface="tx", capture_interface="rx")), [])
+
+    def test_forwarding_checks_fail_closed(self) -> None:
+        for values in (["1"], ["0", "1"], ["0", ""], [OSError("missing")]):
+            with self.subTest(values=values), patch.object(Path, "read_text", side_effect=values):
+                with self.assertRaisesRegex(RuntimeError, "forwarding"):
+                    verify_forwarding_disabled("rx")
 
     def test_linux_timer_rejects_non_gnu_time(self) -> None:
         with patch("run_offline.sys.platform", "linux"), \

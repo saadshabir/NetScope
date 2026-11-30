@@ -15,7 +15,10 @@ use std::net::IpAddr;
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum WsServerMsg {
     /// Sent immediately after the WebSocket upgrade succeeds.
-    Hello { version: String, tick_ms: u64 },
+    Hello {
+        version: String,
+        tick_ms: u64,
+    },
 
     /// A merged per-tick frame containing stats and batched live events.
     Frame(Frame),
@@ -28,15 +31,23 @@ pub enum WsServerMsg {
 
     /// Full packet detail (requested by client).
     PacketDetail(PacketDetail),
+    PacketDetailExpired {
+        id: u64,
+    },
 
     /// Anomaly alert forwarded in real time.
     Alert(AlertMsg),
 
     /// Response to a client-side performance ping.
-    PerfPong { client_ts: u64, server_ts: u64 },
+    PerfPong {
+        client_ts: u64,
+        server_ts: u64,
+    },
 
     /// Error response for invalid client messages.
-    Error { message: String },
+    Error {
+        message: String,
+    },
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -206,10 +217,8 @@ pub enum WsClientMsg {
 pub enum CaptureEvent {
     /// Periodic stats tick.
     Tick(StatsTick),
-    /// A sampled packet summary.
-    Packet(PacketSample),
-    /// A stored packet for the detail ring buffer.
-    PacketStored(StoredPacket),
+    /// Store the detail before publishing its sample.
+    Packet(PacketSample, StoredPacket),
     /// An anomaly alert.
     Alert(AlertMsg),
 }

@@ -82,6 +82,7 @@ pub struct FlowTracker {
     timeout_secs: f64,
     max_flows: usize,
     last_prune: f64,
+    web_interval: u32,
     // Lower bound on retained last-seen times. Observations can only move an
     // existing flow forward; new flows can lower this bound. A sweep refreshes
     // it, allowing subsequent active-only expiry checks to avoid a table scan.
@@ -131,6 +132,7 @@ impl FlowTracker {
             timeout_secs,
             max_flows,
             last_prune: 0.0,
+            web_interval: 0,
             oldest_last_seen: f64::INFINITY,
             eviction_clock: VecDeque::new(),
             track_rtt,
@@ -222,7 +224,7 @@ impl FlowTracker {
         self.observe_inner(ts, wire_len, packet, None);
     }
 
-    /// Observe a packet and collect capacity evictions immediately.
+    /// Observe a packet and collect replaced or evicted flows immediately.
     pub fn observe_collect(
         &mut self,
         ts: f64,
@@ -294,11 +296,23 @@ impl FlowTracker {
                 (CompactFlowKey::V6(key), direction)
             }
         };
-        // Only check membership separately when a new flow would need an
-        // eviction. Otherwise the entry lookup handles admission and updates.
+        let reused = self.timeout_secs > 0.0
+            && ts - self.oldest_last_seen > self.timeout_secs
+            && self
+                .last_seen(compact_key)
+                .is_some_and(|last| ts - last > self.timeout_secs);
+        if reused {
+            self.remove_flow(
+                compact_key,
+                ts,
+                ExpiredFlowReason::Timeout,
+                out.as_deref_mut(),
+            );
+        }
+        // A new tuple at capacity needs room before insertion.
         if self.max_flows > 0
             && self.len() >= self.max_flows
-            && !self.contains_compact_key(compact_key)
+            && self.last_seen(compact_key).is_none()
         {
             while self.len() >= self.max_flows {
                 self.evict_one(ts, out.as_deref_mut());
@@ -312,6 +326,7 @@ impl FlowTracker {
                     is_new = true;
                     FlowEntry::new(ts, protocol)
                 });
+                entry.begin_web_interval(self.web_interval);
                 entry.observe(ts, direction, wire_len, flags);
                 if protocol == FlowProtocol::Tcp
                     && let (Some(seq), Some(seq_len)) = (seq, seq_len)
@@ -335,6 +350,7 @@ impl FlowTracker {
                         is_new = true;
                         ScaleFlowEntry::new(ts, protocol)
                     });
+                    entry.begin_web_interval(self.web_interval);
                     entry.observe(ts, direction, wire_len, flags);
                 }
                 CompactFlowKey::V6(key) => {
@@ -347,6 +363,7 @@ impl FlowTracker {
                         is_new = true;
                         ScaleFlowEntry::new(ts, protocol)
                     });
+                    entry.begin_web_interval(self.web_interval);
                     entry.observe(ts, direction, wire_len, flags);
                 }
             },
@@ -359,27 +376,28 @@ impl FlowTracker {
             } else {
                 self.oldest_last_seen.min(ts)
             };
-            if self.max_flows > 0 {
+            // A replacement inherits the old tuple's slot in the eviction clock.
+            if self.max_flows > 0 && !reused {
                 self.eviction_clock.push_back(compact_key);
             }
         }
     }
 
-    fn contains_compact_key(&self, key: CompactFlowKey) -> bool {
+    fn last_seen(&self, key: CompactFlowKey) -> Option<f64> {
         match (&self.store, key) {
-            (FlowStore::Full(flows), key) => flows.contains_key(&key.to_flow_key()),
+            (FlowStore::Full(flows), key) => flows.get(&key.to_flow_key()).map(|e| e.last_seen),
             (FlowStore::Scale { flows_v4, .. }, CompactFlowKey::V4(key)) => {
-                flows_v4.contains_key(&key)
+                flows_v4.get(&key).map(ScaleFlowEntry::last_seen)
             }
             (FlowStore::Scale { flows_v6, .. }, CompactFlowKey::V6(key)) => {
-                flows_v6.contains_key(&key)
+                flows_v6.get(&key).map(ScaleFlowEntry::last_seen)
             }
         }
     }
 
     // A bounded second-chance clock keeps recently used flows without sorting
     // the entire table for every insert. Each reference buys one extra pass.
-    fn evict_one(&mut self, ts: f64, mut out: Option<&mut Vec<ExpiredFlowEvent>>) {
+    fn evict_one(&mut self, ts: f64, out: Option<&mut Vec<ExpiredFlowEvent>>) {
         loop {
             let key = self
                 .eviction_clock
@@ -405,46 +423,43 @@ impl FlowTracker {
                 Some(false) => {}
             }
 
-            // Most runs need only removal accounting. Build a snapshot only
-            // when an expired-flow sink will consume it.
-            let collect = out.is_some();
-            let mut flow = match (&mut self.store, key) {
-                (FlowStore::Full(flows), key) => {
-                    let flow_key = key.to_flow_key();
-                    let entry = flows.remove(&flow_key).expect("clock flow exists");
-                    collect.then(|| FlowSnapshot::from_entry(&flow_key, &entry))
-                }
-                (FlowStore::Scale { flows_v4, .. }, CompactFlowKey::V4(key)) => {
-                    flows_v4.remove(&key).and_then(|entry| {
-                        collect.then(|| {
-                            FlowSnapshot::from_scale_entry(
-                                &CompactFlowKey::V4(key).to_flow_key(),
-                                &entry,
-                            )
-                        })
-                    })
-                }
-                (FlowStore::Scale { flows_v6, .. }, CompactFlowKey::V6(key)) => {
-                    flows_v6.remove(&key).and_then(|entry| {
-                        collect.then(|| {
-                            FlowSnapshot::from_scale_entry(
-                                &CompactFlowKey::V6(key).to_flow_key(),
-                                &entry,
-                            )
-                        })
-                    })
-                }
-            };
-            self.application.remove(key, flow.as_mut());
-            self.stats.evicted = self.stats.evicted.saturating_add(1);
-            if let (Some(out), Some(flow)) = (out.as_mut(), flow) {
-                out.push(ExpiredFlowEvent {
-                    ts,
-                    reason: ExpiredFlowReason::Eviction,
-                    flow,
-                });
-            }
+            self.remove_flow(key, ts, ExpiredFlowReason::Eviction, out);
             return;
+        }
+    }
+
+    fn remove_flow(
+        &mut self,
+        key: CompactFlowKey,
+        ts: f64,
+        reason: ExpiredFlowReason,
+        out: Option<&mut Vec<ExpiredFlowEvent>>,
+    ) {
+        let collect = out.is_some();
+        let mut flow = match (&mut self.store, key) {
+            (FlowStore::Full(flows), _) => {
+                let full_key = key.to_flow_key();
+                let entry = flows.remove(&full_key).expect("tracked flow");
+                collect.then(|| FlowSnapshot::from_entry(&full_key, &entry))
+            }
+            (FlowStore::Scale { flows_v4, .. }, CompactFlowKey::V4(k)) => {
+                let entry = flows_v4.remove(&k).expect("tracked flow");
+                collect.then(|| FlowSnapshot::from_scale_entry(&key.to_flow_key(), &entry))
+            }
+            (FlowStore::Scale { flows_v6, .. }, CompactFlowKey::V6(k)) => {
+                let entry = flows_v6.remove(&k).expect("tracked flow");
+                collect.then(|| FlowSnapshot::from_scale_entry(&key.to_flow_key(), &entry))
+            }
+        };
+        self.application.remove(key, flow.as_mut());
+        match reason {
+            ExpiredFlowReason::Timeout => self.stats.expired = self.stats.expired.saturating_add(1),
+            ExpiredFlowReason::Eviction => {
+                self.stats.evicted = self.stats.evicted.saturating_add(1)
+            }
+        }
+        if let (Some(out), Some(flow)) = (out, flow) {
+            out.push(ExpiredFlowEvent { ts, reason, flow });
         }
     }
 
@@ -456,11 +471,7 @@ impl FlowTracker {
         self.maybe_expire_inner(now, Some(out))
     }
 
-    fn maybe_expire_inner(
-        &mut self,
-        now: f64,
-        mut out: Option<&mut Vec<ExpiredFlowEvent>>,
-    ) -> usize {
+    fn maybe_expire_inner(&mut self, now: f64, out: Option<&mut Vec<ExpiredFlowEvent>>) -> usize {
         self.application.advance(now);
         if now < self.last_prune {
             self.last_prune = now;
@@ -469,8 +480,13 @@ impl FlowTracker {
         if now - self.last_prune < 1.0 {
             return 0;
         }
-        self.last_prune = now;
+        self.expire_at(now, out)
+    }
 
+    /// Sweep at an ordered capture-time checkpoint, including the final frame.
+    pub fn expire_at(&mut self, now: f64, mut out: Option<&mut Vec<ExpiredFlowEvent>>) -> usize {
+        self.application.advance(now);
+        self.last_prune = now;
         if (self.timeout_secs <= 0.0 || now - self.oldest_last_seen <= self.timeout_secs)
             && (self.max_flows == 0 || self.len() <= self.max_flows)
         {
@@ -649,7 +665,7 @@ impl FlowTracker {
         }
         if removed > 0 {
             let mut clock = std::mem::take(&mut self.eviction_clock);
-            clock.retain(|key| self.contains_compact_key(*key));
+            clock.retain(|key| self.last_seen(*key).is_some());
             self.eviction_clock = clock;
         }
         removed
@@ -660,169 +676,82 @@ impl FlowTracker {
             return Vec::new();
         }
         match &mut self.store {
-            FlowStore::Full(flows) => {
-                let deltas: Vec<FlowDelta> = exact_top(
-                    flows.iter().map(|(key, entry)| {
-                        (
-                            key,
-                            entry
-                                .total_bytes()
-                                .saturating_sub(entry.last_report_bytes_stats),
-                        )
+            FlowStore::Full(flows) => exact_top(
+                flows.iter_mut().map(|(key, entry)| {
+                    let total = entry.total_bytes();
+                    let delta = total.saturating_sub(entry.last_report_bytes_stats);
+                    entry.last_report_bytes_stats = total;
+                    (key, delta)
+                }),
+                n,
+            )
+            .into_iter()
+            .map(|(key, delta_bytes)| FlowDelta {
+                key: key.clone(),
+                delta_bytes,
+            })
+            .collect(),
+            FlowStore::Scale { flows_v4, flows_v6 } => {
+                let entries = flows_v4
+                    .iter_mut()
+                    .map(|(key, e)| (CompactFlowKey::V4(*key), e))
+                    .chain(
+                        flows_v6
+                            .iter_mut()
+                            .map(|(key, e)| (CompactFlowKey::V6(*key), e)),
+                    );
+                exact_top(
+                    entries.map(|(key, e)| {
+                        let delta = e.stats_delta();
+                        e.mark_stats_reported();
+                        (key, delta)
                     }),
                     n,
                 )
                 .into_iter()
                 .map(|(key, delta_bytes)| FlowDelta {
-                    key: key.clone(),
+                    key: key.to_flow_key(),
                     delta_bytes,
                 })
-                .collect();
-
-                for d in &deltas {
-                    if let Some(entry) = flows.get_mut(&d.key) {
-                        entry.last_report_bytes_stats = entry.total_bytes();
-                    }
-                }
-                deltas
-            }
-            FlowStore::Scale {
-                flows_v4, flows_v6, ..
-            } => {
-                let deltas =
-                    exact_top(
-                        flows_v4
-                            .iter()
-                            .map(|(key, entry)| (CompactFlowKey::V4(*key), entry.stats_delta()))
-                            .chain(flows_v6.iter().map(|(key, entry)| {
-                                (CompactFlowKey::V6(*key), entry.stats_delta())
-                            })),
-                        n,
-                    );
-
-                for (key, _) in &deltas {
-                    match key {
-                        CompactFlowKey::V4(k) => {
-                            if let Some(entry) = flows_v4.get_mut(k) {
-                                entry.mark_stats_reported();
-                            }
-                        }
-                        CompactFlowKey::V6(k) => {
-                            if let Some(entry) = flows_v6.get_mut(k) {
-                                entry.mark_stats_reported();
-                            }
-                        }
-                    }
-                }
-
-                deltas
-                    .into_iter()
-                    .map(|(key, delta_bytes)| FlowDelta {
-                        key: key.to_flow_key(),
-                        delta_bytes,
-                    })
-                    .collect()
+                .collect()
             }
         }
     }
 
-    /// Return top-N flows by delta bytes, paired with their full snapshot.
-    ///
-    /// This resets the delta counters for the returned flows (same as
-    /// `top_flows_by_delta`) but also produces the `FlowSnapshot` the web
-    /// dashboard needs.
+    /// Rank and snapshot active flows over the dashboard's reporting interval.
     pub fn top_flows_with_snapshot(&mut self, n: usize) -> Vec<(FlowDelta, FlowSnapshot)> {
         if n == 0 {
             return Vec::new();
         }
-        match &mut self.store {
-            FlowStore::Full(flows) => {
-                let deltas: Vec<FlowDelta> = exact_top(
-                    flows.iter().map(|(key, entry)| {
-                        (
-                            key,
-                            entry
-                                .total_bytes()
-                                .saturating_sub(entry.last_report_bytes_web),
-                        )
-                    }),
-                    n,
+        let interval = self.web_interval;
+        let ranked = match &self.store {
+            FlowStore::Full(flows) => exact_top(
+                flows
+                    .iter()
+                    .map(|(key, e)| (key, e.interval_bytes(interval))),
+                n,
+            )
+            .into_iter()
+            .map(|(key, bytes)| {
+                (
+                    CompactFlowKey::from_flow_key(key).expect("tracked flow"),
+                    bytes,
                 )
-                .into_iter()
-                .map(|(key, delta_bytes)| FlowDelta {
-                    key: key.clone(),
-                    delta_bytes,
-                })
-                .collect();
-
-                let mut result = Vec::with_capacity(deltas.len());
-                for d in deltas {
-                    if let Some(entry) = flows.get_mut(&d.key) {
-                        entry.last_report_bytes_web = entry.total_bytes();
-                        let key = CompactFlowKey::from_flow_key(&d.key).expect("tracked flow key");
-                        let snap = self
-                            .application
-                            .enrich(key, FlowSnapshot::from_entry(&d.key, entry));
-                        result.push((d, snap));
-                    }
-                }
-                result
-            }
-            FlowStore::Scale { flows_v4, flows_v6 } => {
-                let deltas = exact_top(
-                    flows_v4
-                        .iter()
-                        .map(|(key, entry)| (CompactFlowKey::V4(*key), entry.web_delta()))
-                        .chain(
-                            flows_v6
-                                .iter()
-                                .map(|(key, entry)| (CompactFlowKey::V6(*key), entry.web_delta())),
-                        ),
-                    n,
-                );
-
-                let mut result = Vec::with_capacity(deltas.len());
-                for (compact_key, delta_bytes) in deltas {
-                    match compact_key {
-                        CompactFlowKey::V4(key) => {
-                            if let Some(entry) = flows_v4.get_mut(&key) {
-                                entry.mark_web_reported();
-                                let flow_key = CompactFlowKey::V4(key).to_flow_key();
-                                let snap = self.application.enrich(
-                                    compact_key,
-                                    FlowSnapshot::from_scale_entry(&flow_key, entry),
-                                );
-                                result.push((
-                                    FlowDelta {
-                                        key: flow_key,
-                                        delta_bytes,
-                                    },
-                                    snap,
-                                ));
-                            }
-                        }
-                        CompactFlowKey::V6(key) => {
-                            if let Some(entry) = flows_v6.get_mut(&key) {
-                                entry.mark_web_reported();
-                                let flow_key = CompactFlowKey::V6(key).to_flow_key();
-                                let snap = self.application.enrich(
-                                    compact_key,
-                                    FlowSnapshot::from_scale_entry(&flow_key, entry),
-                                );
-                                result.push((
-                                    FlowDelta {
-                                        key: flow_key,
-                                        delta_bytes,
-                                    },
-                                    snap,
-                                ));
-                            }
-                        }
-                    }
-                }
-                result
-            }
-        }
+            })
+            .collect(),
+            FlowStore::Scale { flows_v4, flows_v6 } => exact_top(
+                flows_v4
+                    .iter()
+                    .map(|(k, e)| (CompactFlowKey::V4(*k), e.interval_bytes(interval)))
+                    .chain(
+                        flows_v6
+                            .iter()
+                            .map(|(k, e)| (CompactFlowKey::V6(*k), e.interval_bytes(interval))),
+                    ),
+                n,
+            ),
+        };
+        self.finish_web_interval(ranked)
     }
 
     pub fn snapshot(&self) -> Vec<FlowSnapshot> {
@@ -885,113 +814,69 @@ impl FlowTracker {
             return Vec::new();
         }
 
-        match &mut self.store {
-            FlowStore::Full(flows) => {
-                let mut seen = AHashSet::with_capacity(keys.len());
-                let mut out = Vec::with_capacity(keys.len());
-                for compact_key in keys {
-                    if !seen.insert(*compact_key) {
-                        continue;
-                    }
-                    let key = compact_key.to_flow_key();
-                    if let Some(entry) = flows.get_mut(&key) {
-                        let total = entry.total_bytes();
-                        let delta = total.saturating_sub(entry.last_report_bytes_web);
-                        if delta > 0 {
-                            out.push((
-                                FlowDelta {
-                                    key: key.clone(),
-                                    delta_bytes: delta,
-                                },
-                                FlowSnapshot::from_entry(&key, entry),
-                            ));
+        let mut seen = AHashSet::with_capacity(keys.len());
+        let ranked = exact_top(
+            keys.iter()
+                .filter(|key| seen.insert(**key))
+                .filter_map(|key| {
+                    let bytes = match (&self.store, key) {
+                        (FlowStore::Full(flows), key) => flows
+                            .get(&key.to_flow_key())?
+                            .interval_bytes(self.web_interval),
+                        (FlowStore::Scale { flows_v4, .. }, CompactFlowKey::V4(k)) => {
+                            flows_v4.get(k)?.interval_bytes(self.web_interval)
                         }
-                    }
-                }
-
-                out.sort_unstable_by(|a, b| b.0.delta_bytes.cmp(&a.0.delta_bytes));
-                out.truncate(n.min(out.len()));
-
-                for (delta, snapshot) in &mut out {
-                    if let Some(entry) = flows.get_mut(&delta.key) {
-                        entry.last_report_bytes_web = entry.total_bytes();
-                    }
-                    let key = CompactFlowKey::from_flow_key(&delta.key).expect("tracked flow key");
-                    self.application.fill_snapshot(key, snapshot);
-                }
-
-                out
-            }
-            FlowStore::Scale { flows_v4, flows_v6 } => {
-                let mut seen = AHashSet::with_capacity(keys.len());
-                let mut out: Vec<(CompactFlowKey, u64, FlowSnapshot)> =
-                    Vec::with_capacity(keys.len());
-
-                for compact_key in keys {
-                    if !seen.insert(*compact_key) {
-                        continue;
-                    }
-
-                    match compact_key {
-                        CompactFlowKey::V4(k) => {
-                            if let Some(entry) = flows_v4.get_mut(k) {
-                                let delta = entry.web_delta();
-                                if delta > 0 {
-                                    let flow_key = CompactFlowKey::V4(*k).to_flow_key();
-                                    out.push((
-                                        CompactFlowKey::V4(*k),
-                                        delta,
-                                        FlowSnapshot::from_scale_entry(&flow_key, entry),
-                                    ));
-                                }
-                            }
+                        (FlowStore::Scale { flows_v6, .. }, CompactFlowKey::V6(k)) => {
+                            flows_v6.get(k)?.interval_bytes(self.web_interval)
                         }
-                        CompactFlowKey::V6(k) => {
-                            if let Some(entry) = flows_v6.get_mut(k) {
-                                let delta = entry.web_delta();
-                                if delta > 0 {
-                                    let flow_key = CompactFlowKey::V6(*k).to_flow_key();
-                                    out.push((
-                                        CompactFlowKey::V6(*k),
-                                        delta,
-                                        FlowSnapshot::from_scale_entry(&flow_key, entry),
-                                    ));
-                                }
-                            }
-                        }
+                    };
+                    Some((*key, bytes))
+                }),
+            n,
+        );
+        self.finish_web_interval(ranked)
+    }
+
+    fn finish_web_interval(
+        &mut self,
+        ranked: Vec<(CompactFlowKey, u64)>,
+    ) -> Vec<(FlowDelta, FlowSnapshot)> {
+        let result = ranked
+            .into_iter()
+            .map(|(key, delta_bytes)| {
+                let flow_key = key.to_flow_key();
+                let snapshot = match (&self.store, key) {
+                    (FlowStore::Full(flows), _) => {
+                        FlowSnapshot::from_entry(&flow_key, &flows[&flow_key])
                     }
-                }
-
-                out.sort_unstable_by(|a, b| b.1.cmp(&a.1));
-                out.truncate(n.min(out.len()));
-
-                for (compact_key, _, _) in &out {
-                    match compact_key {
-                        CompactFlowKey::V4(k) => {
-                            if let Some(entry) = flows_v4.get_mut(k) {
-                                entry.mark_web_reported();
-                            }
-                        }
-                        CompactFlowKey::V6(k) => {
-                            if let Some(entry) = flows_v6.get_mut(k) {
-                                entry.mark_web_reported();
-                            }
-                        }
+                    (FlowStore::Scale { flows_v4, .. }, CompactFlowKey::V4(k)) => {
+                        FlowSnapshot::from_scale_entry(&flow_key, &flows_v4[&k])
                     }
-                }
+                    (FlowStore::Scale { flows_v6, .. }, CompactFlowKey::V6(k)) => {
+                        FlowSnapshot::from_scale_entry(&flow_key, &flows_v6[&k])
+                    }
+                };
+                (
+                    FlowDelta {
+                        key: flow_key,
+                        delta_bytes,
+                    },
+                    self.application.enrich(key, snapshot),
+                )
+            })
+            .collect();
 
-                out.into_iter()
-                    .map(|(compact_key, delta_bytes, snapshot)| {
-                        (
-                            FlowDelta {
-                                key: compact_key.to_flow_key(),
-                                delta_bytes,
-                            },
-                            self.application.enrich(compact_key, snapshot),
-                        )
-                    })
-                    .collect()
+        self.web_interval = self.web_interval.wrapping_add(1);
+        if self.web_interval == 0 {
+            // Reset every baseline before recycling interval numbers.
+            match &mut self.store {
+                FlowStore::Full(flows) => flows.values_mut().for_each(|e| e.reset_web_interval(0)),
+                FlowStore::Scale { flows_v4, flows_v6 } => flows_v4
+                    .values_mut()
+                    .chain(flows_v6.values_mut())
+                    .for_each(|e| e.reset_web_interval(0)),
             }
         }
+        result
     }
 }

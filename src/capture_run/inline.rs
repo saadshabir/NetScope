@@ -1,6 +1,6 @@
-use super::{emit_capture_ready, read_packet};
+use super::{emit_capture_ready, read_and_save_packet};
 use crate::capture_source::{CaptureRead, CaptureSource, packet_timestamp};
-use crate::pcap_rotation::{RotatingSavefile, flush_savefile, write_packet_to_savefile};
+use crate::pcap_rotation::{RotatingSavefile, flush_savefile};
 use crate::runtime_config::RuntimeConfig;
 
 use netscope::run_summary::RunAccounting;
@@ -174,6 +174,7 @@ pub(super) fn run_capture_inline(
 
     emit_capture_ready(config, None);
 
+    let mut boundary_packet = None;
     let capture_result = (|| -> Result<(), Box<dyn std::error::Error>> {
         while running.load(Ordering::SeqCst) {
             // Check packet count limit
@@ -182,7 +183,13 @@ pub(super) fn run_capture_inline(
             }
 
             // Read next packet
-            let packet = match read_packet(cap, &mut savefile)? {
+            let packet = match read_and_save_packet(
+                cap,
+                &mut savefile,
+                &mut boundary_packet,
+                accounting,
+                |_| {},
+            )? {
                 CaptureRead::Packet(packet) => Some(packet),
                 CaptureRead::Idle => None,
                 CaptureRead::Eof => break,
@@ -190,20 +197,12 @@ pub(super) fn run_capture_inline(
 
             if let Some(packet) = packet {
                 let wire_len = packet.header.len as u64;
-                let packet_count = accounting.record_input_frame(wire_len);
+                let packet_count = accounting.frames_read;
 
                 let timestamp = packet_timestamp(&packet);
                 capture_watermark =
                     Some(capture_watermark.map_or(timestamp, |ts| ts.max(timestamp)));
                 let raw_data = packet.data;
-
-                if let Err(err) = write_packet_to_savefile(&mut savefile, &packet, packet_count) {
-                    tracing::error!(error = %err, "pcap write error");
-                    accounting
-                        .output_errors
-                        .push(format!("pcap write error: {err}"));
-                    return Err(Box::new(err));
-                }
 
                 let result = protocol::parse_packet_with_linktype(raw_data, link_type);
                 accounting.record_packet_parse(&result);
@@ -271,17 +270,10 @@ pub(super) fn run_capture_inline(
                             );
                             if handle
                                 .event_tx
-                                .try_send(web::messages::CaptureEvent::Packet(sample))
+                                .try_send(web::messages::CaptureEvent::Packet(sample, stored))
                                 .is_err()
                             {
                                 tracing::trace!("web event channel full, dropping packet sample");
-                            }
-                            if handle
-                                .event_tx
-                                .try_send(web::messages::CaptureEvent::PacketStored(stored))
-                                .is_err()
-                            {
-                                tracing::trace!("web event channel full, dropping stored packet");
                             }
                         }
 
@@ -473,7 +465,14 @@ pub(super) fn run_capture_inline(
         Ok(())
     })();
 
+    let export_flows =
+        super::should_export_flows(&config.output, savefile.as_deref(), capture_result.is_ok());
     let mut final_error = capture_result.err().map(|err| err.to_string());
+    if cap.mode() == crate::capture_source::CaptureMode::Offline
+        && let Some(now) = capture_watermark
+    {
+        flow_tracker.expire_at(now, emit_expired_flows.then_some(&mut expired_flow_events));
+    }
     if let Err(err) =
         flush_expired_flows_accounted(&mut output_sinks, &mut expired_flow_events, accounting)
     {
@@ -495,41 +494,12 @@ pub(super) fn run_capture_inline(
         final_error.get_or_insert_with(|| err.to_string());
     }
 
-    if config.output.export_json.is_some() || config.output.export_csv.is_some() {
-        let snapshot = flow_tracker.snapshot();
-        if let Some(path) = &config.output.export_json {
-            if let Err(err) = flow::write_flow_json(path.as_ref(), &snapshot) {
-                accounting.output_errors.push(format!(
-                    "flow JSON export '{}' failed: {err}",
-                    path.display()
-                ));
-                final_error.get_or_insert_with(|| err.to_string());
-            } else {
-                println!("  Flow export (JSON): {}", path.display());
-            }
-        }
-        if let Some(path) = &config.output.export_csv {
-            if let Err(err) = flow::write_flow_csv(path.as_ref(), &snapshot) {
-                accounting.output_errors.push(format!(
-                    "flow CSV export '{}' failed: {err}",
-                    path.display()
-                ));
-                final_error.get_or_insert_with(|| err.to_string());
-            } else {
-                println!("  Flow export (CSV):  {}", path.display());
-            }
-        }
+    if export_flows {
+        super::export_flows(&config.output, &flow_tracker.snapshot(), accounting);
     }
 
     if let Some(err) = final_error {
         return Err(std::io::Error::other(err).into());
-    }
-    if !accounting.output_errors.is_empty() {
-        return Err(std::io::Error::other(format!(
-            "{} output error(s) occurred",
-            accounting.output_errors.len()
-        ))
-        .into());
     }
     Ok(())
 }

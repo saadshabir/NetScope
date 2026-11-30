@@ -112,6 +112,16 @@ impl AggregatorHandle {
         self.inner.lock().ok()?.latest_tick.take()
     }
 
+    pub(super) fn missing_shards(&self) -> Vec<usize> {
+        let state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        state
+            .shard_snapshots
+            .iter()
+            .enumerate()
+            .filter_map(|(shard, snapshot)| snapshot.is_none().then_some(shard))
+            .collect()
+    }
+
     pub fn worker_stats(&self) -> WorkerRunStats {
         self.inner
             .lock()
@@ -242,18 +252,10 @@ pub fn run(rx: Receiver<WorkerEvent>, handle: AggregatorHandle, config: Aggregat
                         #[cfg(feature = "dashboard")]
                         &web_event_tx,
                         &mut output_sinks,
-                        DrainMode::Full,
                     ) {
                         handle_fatal_error(&handle, &running, err, "event handling failed");
-                        let _ = drain_channel(
-                            &rx,
-                            &handle,
-                            #[cfg(feature = "dashboard")]
-                            &web_event_tx,
-                            &mut output_sinks,
-                            DrainMode::ShutdownOnly,
-                        );
-                        break;
+                        // The failed sink disables itself. Finish draining the workers
+                        // so surviving sinks and final accounting are still collected.
                     }
                 }
             },
@@ -293,22 +295,7 @@ pub fn run(rx: Receiver<WorkerEvent>, handle: AggregatorHandle, config: Aggregat
                     tick_start = Instant::now();
                 }
             }
-            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
-                // All workers have dropped their senders — drain whatever
-                // remains in the channel before exiting so that Shutdown
-                // events (and their flow snapshots) are not lost.
-                if let Err(err) = drain_channel(
-                    &rx,
-                    &handle,
-                    #[cfg(feature = "dashboard")]
-                    &web_event_tx,
-                    &mut output_sinks,
-                    DrainMode::Full,
-                ) {
-                    handle_fatal_error(&handle, &running, err, "failed while draining events");
-                }
-                break;
-            }
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
         }
     }
 
@@ -359,33 +346,12 @@ pub struct AggregatorRunConfig {
     pub running: Arc<AtomicBool>,
 }
 
-enum DrainMode {
-    Full,
-    ShutdownOnly,
-}
-
-impl Clone for DrainMode {
-    fn clone(&self) -> Self {
-        match self {
-            DrainMode::Full => DrainMode::Full,
-            DrainMode::ShutdownOnly => DrainMode::ShutdownOnly,
-        }
-    }
-}
-
 fn handle_event(
     event: WorkerEvent,
     handle: &AggregatorHandle,
     #[cfg(feature = "dashboard")] web_event_tx: &Option<mpsc::Sender<CaptureEvent>>,
     output_sinks: &mut OutputSinks,
-    mode: DrainMode,
 ) -> Result<(), std::io::Error> {
-    if let DrainMode::ShutdownOnly = mode
-        && !matches!(event, WorkerEvent::Shutdown(_))
-    {
-        return Ok(());
-    }
-
     match event {
         WorkerEvent::Shutdown(shutdown) => {
             let mut state = handle.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -395,42 +361,12 @@ fn handle_event(
             output_sinks.write_expired_flows(&events)?;
         }
         #[cfg(feature = "dashboard")]
-        WorkerEvent::Packet(sample) => {
+        WorkerEvent::Packet(sample, stored) => {
             if let Some(tx) = web_event_tx {
-                let _ = tx.try_send(CaptureEvent::Packet(sample));
-            }
-        }
-        #[cfg(feature = "dashboard")]
-        WorkerEvent::PacketStored(stored) => {
-            if let Some(tx) = web_event_tx {
-                let _ = tx.try_send(CaptureEvent::PacketStored(stored));
+                let _ = tx.try_send(CaptureEvent::Packet(sample, stored));
             }
         }
         WorkerEvent::ShardTick(_) => {}
-    }
-
-    Ok(())
-}
-
-/// Drain all remaining events from the channel.
-/// Used during normal shutdown and fatal-error paths to collect final
-/// snapshots (and optionally flush sinks).
-fn drain_channel(
-    rx: &Receiver<WorkerEvent>,
-    handle: &AggregatorHandle,
-    #[cfg(feature = "dashboard")] web_event_tx: &Option<mpsc::Sender<CaptureEvent>>,
-    output_sinks: &mut OutputSinks,
-    mode: DrainMode,
-) -> Result<(), std::io::Error> {
-    while let Ok(event) = rx.try_recv() {
-        handle_event(
-            event,
-            handle,
-            #[cfg(feature = "dashboard")]
-            web_event_tx,
-            output_sinks,
-            mode.clone(),
-        )?;
     }
 
     Ok(())

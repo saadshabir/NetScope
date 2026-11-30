@@ -97,7 +97,14 @@ impl CaptureSource {
         }
         #[cfg(not(unix))]
         {
-            let _ = exclusive;
+            if exclusive {
+                netscope::output_file::create_new(path.as_ref()).map_err(|err| {
+                    pcap::Error::PcapError(format!(
+                        "cannot create {}: {err}",
+                        path.as_ref().display()
+                    ))
+                })?;
+            }
             match self {
                 CaptureSource::Live(cap) => cap.savefile(path),
                 CaptureSource::Offline(cap) => cap.savefile(path),
