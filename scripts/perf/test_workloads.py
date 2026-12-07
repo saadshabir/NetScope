@@ -11,7 +11,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from workloads import ROOT, _make_packet, generate_workload
+from workloads import BASE_TIMESTAMP, ROOT, _make_packet, generate_workload
 
 
 def checksum_valid(data: bytes) -> bool:
@@ -49,6 +49,32 @@ class WorkloadChecksumTests(unittest.TestCase):
 
 
 class SmokeWorkloadTests(unittest.TestCase):
+    def test_custom_spacing_changes_only_record_times(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            default = Path(directory) / "default.pcap"
+            spaced = Path(directory) / "spaced.pcap"
+            generate_workload("high-cardinality", 3, default)
+            manifest = generate_workload("high-cardinality", 3, spaced, spacing_us=1_250_000)
+            self.assertEqual(manifest["timestamp_spacing_microseconds"], 1_250_000)
+            before, after = default.read_bytes(), spaced.read_bytes()
+            offset = 24
+            for i in range(3):
+                seconds, micros, length, _ = struct.unpack_from("<IIII", after, offset)
+                self.assertEqual((seconds - manifest["timestamp_start_unix_seconds"], micros),
+                                 divmod(i * 1_250_000, 1_000_000))
+                end = offset + 16 + length
+                self.assertEqual(before[offset + 8:end], after[offset + 8:end])
+                offset = end
+
+    def test_spacing_respects_signed_pcap_seconds(self) -> None:
+        rollover_spacing_us = (2**31 - BASE_TIMESTAMP) * 1_000_000
+        with tempfile.TemporaryDirectory() as directory:
+            trace = Path(directory) / "boundary.pcap"
+            manifest = generate_workload("steady-flow", 2, trace, spacing_us=rollover_spacing_us - 1)
+            self.assertEqual(manifest["timestamp_end_unix_seconds"], 2_147_483_647.999999)
+            with self.assertRaises(ValueError):
+                generate_workload("steady-flow", 2, trace, spacing_us=rollover_spacing_us)
+
     def test_smoke_workloads_match_tracked_manifests(self) -> None:
         reference_dir = ROOT / "docs" / "benchmarks" / "workloads-10k-smoke"
         packet_count = 10_000

@@ -1,0 +1,772 @@
+diff --git a/scripts/perf/test_workloads.py b/scripts/perf/test_workloads.py
+index 5328209..f528475 100644
+--- a/scripts/perf/test_workloads.py
++++ b/scripts/perf/test_workloads.py
+@@ -49,6 +49,25 @@ class WorkloadChecksumTests(unittest.TestCase):
+ 
+ 
+ class SmokeWorkloadTests(unittest.TestCase):
++    def test_custom_spacing_changes_only_record_times(self) -> None:
++        with tempfile.TemporaryDirectory() as directory:
++            default = Path(directory) / "default.pcap"
++            spaced = Path(directory) / "spaced.pcap"
++            generate_workload("high-cardinality", 3, default)
++            manifest = generate_workload("high-cardinality", 3, spaced, spacing_us=1_250_000)
++            self.assertEqual(manifest["timestamp_spacing_microseconds"], 1_250_000)
++            before, after = default.read_bytes(), spaced.read_bytes()
++            offset = 24
++            for i in range(3):
++                seconds, micros, length, _ = struct.unpack_from("<IIII", after, offset)
++                self.assertEqual((seconds - manifest["timestamp_start_unix_seconds"], micros),
++                                 divmod(i * 1_250_000, 1_000_000))
++                end = offset + 16 + length
++                self.assertEqual(before[offset + 8:end], after[offset + 8:end])
++                offset = end
++            with self.assertRaises(ValueError):
++                generate_workload("high-cardinality", 3, spaced, spacing_us=2**32 * 1_000_000)
++
+     def test_smoke_workloads_match_tracked_manifests(self) -> None:
+         reference_dir = ROOT / "docs" / "benchmarks" / "workloads-10k-smoke"
+         packet_count = 10_000
+diff --git a/scripts/perf/workloads.py b/scripts/perf/workloads.py
+index 656b7bc..e00f0d1 100644
+--- a/scripts/perf/workloads.py
++++ b/scripts/perf/workloads.py
+@@ -236,7 +236,9 @@ def _write_packet(file: BinaryIO, frame: bytes, index: int, spacing_us: int) ->
+     file.write(frame)
+ 
+ 
+-def generate_workload(name: str, packet_count: int, output: Path) -> dict:
++def generate_workload(
++    name: str, packet_count: int, output: Path, *, spacing_us: int | None = None
++) -> dict:
+     if name not in WORKLOADS:
+         raise ValueError(f"unknown workload {name!r}; choose from {', '.join(WORKLOADS)}")
+     if packet_count < 1:
+@@ -250,7 +252,10 @@ def generate_workload(name: str, packet_count: int, output: Path) -> dict:
+     wire_bytes = 0
+     digest = hashlib.sha256()
+     digest.update(PCAP_GLOBAL_HEADER)
+-    spacing_us = 1 if name in {"high-cardinality", "analysis-heavy"} else 10
++    if spacing_us is None:
++        spacing_us = 1 if name in {"high-cardinality", "analysis-heavy"} else 10
++    if spacing_us < 0 or BASE_TIMESTAMP + (packet_count - 1) * spacing_us // 1_000_000 > 0xFFFFFFFF:
++        raise ValueError("spacing must be nonnegative and fit the classic-PCAP timestamp range")
+ 
+     output.parent.mkdir(parents=True, exist_ok=True)
+     temporary = output.with_suffix(output.suffix + ".tmp")
+@@ -327,6 +332,7 @@ def main() -> int:
+         "--counts",
+         help="comma-separated packet counts, for example 10000,100000,1000000,5000000",
+     )
++    parser.add_argument("--spacing-us", type=int, help="capture-time spacing between packets in microseconds")
+     args = parser.parse_args()
+ 
+     names = list(WORKLOADS) if args.workload == "all" else [args.workload]
+@@ -344,7 +350,10 @@ def main() -> int:
+     for name in names:
+         for packet_count in counts:
+             trace = args.output_dir / f"{name}-{packet_count}.pcap"
+-            manifest = generate_workload(name, packet_count, trace)
++            try:
++                manifest = generate_workload(name, packet_count, trace, spacing_us=args.spacing_us)
++            except ValueError as error:
++                parser.error(str(error))
+             print(
+                 f"{name}: {manifest['packet_count']:,} packets, "
+                 f"{manifest['wire_bytes']:,} wire bytes, sha256={manifest['pcap_sha256']}"
+diff --git a/src/capture_run/inline.rs b/src/capture_run/inline.rs
+index 6ddeeee..04f0ec2 100644
+--- a/src/capture_run/inline.rs
++++ b/src/capture_run/inline.rs
+@@ -157,8 +157,8 @@ pub(super) fn run_capture_inline(
+     let mut capture_watermark: Option<f64> = None;
+ 
+     let mut stats_last = Instant::now();
+-    let mut stats_bytes: u64 = 0;
+-    let mut stats_packets: u64 = 0;
++    let mut stats_last_bytes = accounting.input_wire_bytes;
++    let mut stats_last_packets = accounting.frames_read;
+     let mut kernel_stats = InlineKernelStats::default();
+     let mut live_stats_poll_last = cap.start_live_stats_poll();
+ 
+@@ -166,9 +166,9 @@ pub(super) fn run_capture_inline(
+     #[cfg(feature = "dashboard")]
+     let mut web_tick_last = Instant::now();
+     #[cfg(feature = "dashboard")]
+-    let mut web_tick_bytes: u64 = 0;
++    let mut web_last_bytes = accounting.input_wire_bytes;
+     #[cfg(feature = "dashboard")]
+-    let mut web_tick_packets: u64 = 0;
++    let mut web_last_packets = accounting.frames_read;
+     #[cfg(feature = "dashboard")]
+     let mut web_frame_seq: u64 = 0;
+ 
+@@ -253,7 +253,6 @@ pub(super) fn run_capture_inline(
+                         } else {
+                             flow_tracker.observe(timestamp, wire_len, &parsed);
+                         }
+-                        sync_flow_accounting(accounting, &flow_tracker);
+ 
+                         // Send packet samples to web dashboard.
+                         #[cfg(feature = "dashboard")]
+@@ -295,14 +294,6 @@ pub(super) fn run_capture_inline(
+                     }
+                 }
+ 
+-                stats_bytes += wire_len;
+-                stats_packets += 1;
+-                #[cfg(feature = "dashboard")]
+-                {
+-                    web_tick_bytes += wire_len;
+-                    web_tick_packets += 1;
+-                }
+-
+                 let watermark = capture_watermark.unwrap_or(timestamp);
+                 if (watermark - last_expire_check_ts) >= 1.0 {
+                     last_expire_check_ts = watermark;
+@@ -348,6 +339,8 @@ pub(super) fn run_capture_inline(
+                 && now.duration_since(stats_last).as_millis() as u64 >= config.stats.interval_ms
+             {
+                 let elapsed = now.duration_since(stats_last).as_secs_f64().max(0.001);
++                let stats_bytes = accounting.input_wire_bytes - stats_last_bytes;
++                let stats_packets = accounting.frames_read - stats_last_packets;
+                 let mbps = stats_bytes as f64 * 8.0 / elapsed / 1_000_000.0;
+                 let pps = stats_packets as f64 / elapsed;
+                 let active_flows = flow_tracker.len();
+@@ -376,8 +369,8 @@ pub(super) fn run_capture_inline(
+                 }
+ 
+                 stats_last = now;
+-                stats_bytes = 0;
+-                stats_packets = 0;
++                stats_last_bytes = accounting.input_wire_bytes;
++                stats_last_packets = accounting.frames_read;
+             }
+ 
+             // Web dashboard tick
+@@ -386,6 +379,8 @@ pub(super) fn run_capture_inline(
+                 let now = Instant::now();
+                 if now.duration_since(web_tick_last).as_millis() as u64 >= config.web.tick_ms {
+                     let elapsed = now.duration_since(web_tick_last).as_secs_f64().max(0.001);
++                    let web_tick_bytes = accounting.input_wire_bytes - web_last_bytes;
++                    let web_tick_packets = accounting.frames_read - web_last_packets;
+                     let mbps = web_tick_bytes as f64 * 8.0 / elapsed / 1_000_000.0;
+                     let pps = web_tick_packets as f64 / elapsed;
+                     let active_flows = flow_tracker.len();
+@@ -457,8 +452,8 @@ pub(super) fn run_capture_inline(
+                     web_frame_seq = web_frame_seq.wrapping_add(1);
+ 
+                     web_tick_last = now;
+-                    web_tick_bytes = 0;
+-                    web_tick_packets = 0;
++                    web_last_bytes = accounting.input_wire_bytes;
++                    web_last_packets = accounting.frames_read;
+                 }
+             }
+         }
+diff --git a/src/display.rs b/src/display.rs
+index 793f100..c6e2dfa 100644
+--- a/src/display.rs
++++ b/src/display.rs
+@@ -6,6 +6,8 @@
+ use crate::packet_format;
+ use crate::protocol::{self, LinkHeader, NetworkHeader, ParsedPacket, TransportHeader, ethernet};
+ 
++use std::fmt::Write as _;
++
+ fn build_packet_summary_line(
+     index: u64,
+     timestamp: f64,
+@@ -16,7 +18,8 @@ fn build_packet_summary_line(
+     let ts = packet_format::format_timestamp(timestamp);
+ 
+     // Build the summary line
+-    let mut summary = format!("#{:<6} {} Link: {}", index, ts, packet.link);
++    let mut summary = String::with_capacity(192);
++    let _ = write!(summary, "#{:<6} {} Link: {}", index, ts, packet.link);
+ 
+     // VLAN info
+     if let Some(vlan) = &packet.vlan_stack {
+@@ -27,7 +30,7 @@ fn build_packet_summary_line(
+                 if idx > 0 {
+                     summary.push('/');
+                 }
+-                summary.push_str(&tag.vlan_id.to_string());
++                let _ = write!(summary, "{}", tag.vlan_id);
+             }
+             if vlan.is_truncated() {
+                 summary.push_str(" (truncated)");
+@@ -39,13 +42,13 @@ fn build_packet_summary_line(
+     if let Some(net) = &packet.network {
+         match net {
+             NetworkHeader::Ipv4(hdr) => {
+-                summary.push_str(&format!(" | IPv4: {}", hdr));
++                let _ = write!(summary, " | IPv4: {}", hdr);
+             }
+             NetworkHeader::Ipv6(hdr) => {
+-                summary.push_str(&format!(" | IPv6: {}", hdr));
++                let _ = write!(summary, " | IPv6: {}", hdr);
+             }
+             NetworkHeader::Arp(hdr) => {
+-                summary.push_str(&format!(" | ARP: {}", hdr));
++                let _ = write!(summary, " | ARP: {}", hdr);
+             }
+         }
+     }
+@@ -54,35 +57,35 @@ fn build_packet_summary_line(
+     if let Some(transport) = &packet.transport {
+         match transport {
+             TransportHeader::Tcp(hdr) => {
+-                summary.push_str(&format!(" | TCP {}", hdr));
++                let _ = write!(summary, " | TCP {}", hdr);
+                 if let Some(tls) = tls {
+-                    summary.push_str(&format!(" | TLS ClientHello sni={}", tls.sni));
++                    let _ = write!(summary, " | TLS ClientHello sni={}", tls.sni);
+                 }
+             }
+             TransportHeader::Udp(hdr) => {
+-                summary.push_str(&format!(" | UDP {}", hdr));
++                let _ = write!(summary, " | UDP {}", hdr);
+                 if let Some(dns) = dns {
+-                    summary.push_str(&format!(" | DNS {}", protocol::dns::brief_summary(dns)));
++                    let _ = write!(summary, " | DNS {}", protocol::dns::brief_summary(dns));
+                 }
+             }
+             TransportHeader::Icmp(hdr) => {
+-                summary.push_str(&format!(" | ICMP {}", hdr));
++                let _ = write!(summary, " | ICMP {}", hdr);
+             }
+             TransportHeader::Icmpv6(hdr) => {
+-                summary.push_str(&format!(" | ICMPv6 {}", hdr));
++                let _ = write!(summary, " | ICMPv6 {}", hdr);
+             }
+         }
+     }
+ 
+     if let Some(error) = &packet.transport_parse_error {
+-        summary.push_str(&format!(" | malformed transport: {}", error));
++        let _ = write!(summary, " | malformed transport: {}", error);
+     } else if packet.unsupported {
+         summary.push_str(" | unsupported protocol payload");
+     }
+ 
+     // Payload size
+     if !packet.payload.is_empty() {
+-        summary.push_str(&format!(" | payload: {} bytes", packet.payload.len()));
++        let _ = write!(summary, " | payload: {} bytes", packet.payload.len());
+     }
+ 
+     summary
+diff --git a/src/flow.rs b/src/flow.rs
+index 6be542d..e5b007f 100644
+--- a/src/flow.rs
++++ b/src/flow.rs
+@@ -257,6 +257,76 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn scattered_timeouts_preserve_refreshed_flows_and_clock_order() {
++        for deep in [false, true] {
++            let mut tracker = FlowTracker::new(10.0, 512, deep, deep, deep);
++            let mut events = Vec::new();
++            let mut observe = |tracker: &mut FlowTracker, port: u16, ts| {
++                let frame = clock_test_frame(port.is_multiple_of(2), port, false);
++                let parsed = parse_packet_with_linktype(&frame, LinkType::Ethernet).unwrap();
++                tracker.observe_collect(ts, frame.len() as u64, &parsed, &mut events);
++            };
++            for port in 1000..1512 {
++                // Insert older timestamps after newer ones within the eviction clock.
++                observe(
++                    &mut tracker,
++                    port,
++                    if port.is_multiple_of(2) { 2.0 } else { 1.0 },
++                );
++            }
++            for port in (1000..1512).step_by(7) {
++                observe(&mut tracker, port, 10.0);
++            }
++            assert_eq!(tracker.expire_at(20.0, None), 512 - 74);
++            assert_eq!(tracker.len(), 74);
++            // Refill and force a full second-chance rotation after expiry.
++            for port in 2000..=2438 {
++                observe(&mut tracker, port, 20.0);
++            }
++            assert_eq!(events.len(), 1);
++            assert_eq!(events[0].reason, ExpiredFlowReason::Eviction);
++            assert_eq!(events[0].flow.endpoint_a.port, 1000);
++            assert_eq!(tracker.expire_at(20.5, Some(&mut events)), 73);
++            assert!(events[1..].iter().all(|e| e.flow.packets_total == 2));
++            assert_eq!(tracker.len(), 439);
++        }
++    }
++
++    #[test]
++    fn late_arrivals_expire_even_behind_a_recent_clock_head() {
++        for deep in [false, true] {
++            let mut tracker = FlowTracker::new(10.0, 512, deep, deep, deep);
++            for port in 1000..1100 {
++                let frame = clock_test_frame(false, port, false);
++                let parsed = parse_packet_with_linktype(&frame, LinkType::Ethernet).unwrap();
++                tracker.observe(if port == 1000 { 1.0 } else { 12.0 }, 54, &parsed);
++            }
++            assert_eq!(tracker.expire_at(12.0, None), 1);
++            let late = clock_test_frame(true, 1100, false);
++            tracker.observe(
++                2.0,
++                74,
++                &parse_packet_with_linktype(&late, LinkType::Ethernet).unwrap(),
++            );
++            assert_eq!(tracker.expire_at(12.0, None), 0); // exactly at the timeout
++            let mut events = Vec::new();
++            assert_eq!(tracker.expire_at(12.125, Some(&mut events)), 1);
++            assert_eq!(events[0].flow.endpoint_a.port, 1100);
++            assert_eq!(tracker.len(), 99);
++            // Refresh the front without moving it in eviction order. Expiry
++            // must still reach the older flows now sitting behind it.
++            let head = clock_test_frame(false, 1001, false);
++            tracker.observe(
++                20.0,
++                54,
++                &parse_packet_with_linktype(&head, LinkType::Ethernet).unwrap(),
++            );
++            assert_eq!(tracker.expire_at(22.125, None), 98);
++            assert_eq!(tracker.snapshot()[0].endpoint_a.port, 1001);
++        }
++    }
++
+     #[test]
+     fn unlimited_flow_admission_counts_each_bidirectional_flow_once() {
+         for deep in [false, true] {
+diff --git a/src/flow/tracker.rs b/src/flow/tracker.rs
+index 1792f47..9e768c0 100644
+--- a/src/flow/tracker.rs
++++ b/src/flow/tracker.rs
+@@ -88,6 +88,9 @@ pub struct FlowTracker {
+     // it, allowing subsequent active-only expiry checks to avoid a table scan.
+     oldest_last_seen: f64,
+     eviction_clock: VecDeque<CompactFlowKey>,
++    // After a sweep finds the clock in last-seen order, the head gives the
++    // next expiry. The tail timestamp lets new arrivals preserve that proof.
++    ordered_tail_ts: Option<f64>,
+     track_rtt: bool,
+     track_retrans: bool,
+     track_out_of_order: bool,
+@@ -135,6 +138,7 @@ impl FlowTracker {
+             web_interval: 0,
+             oldest_last_seen: f64::INFINITY,
+             eviction_clock: VecDeque::new(),
++            ordered_tail_ts: None,
+             track_rtt,
+             track_retrans,
+             track_out_of_order,
+@@ -381,6 +385,17 @@ impl FlowTracker {
+                 self.eviction_clock.push_back(compact_key);
+             }
+         }
++        if let Some(tail) = self.ordered_tail_ts {
++            // A refresh elsewhere in the queue, tuple replacement, or late
++            // arrival may invalidate the order. A later sweep can recover it.
++            self.ordered_tail_ts = if is_new && !reused {
++                (ts >= tail).then_some(ts)
++            } else if self.eviction_clock.back() == Some(&compact_key) {
++                Some(tail.max(ts))
++            } else {
++                None
++            };
++        }
+     }
+ 
+     fn last_seen(&self, key: CompactFlowKey) -> Option<f64> {
+@@ -398,6 +413,7 @@ impl FlowTracker {
+     // A bounded second-chance clock keeps recently used flows without sorting
+     // the entire table for every insert. Each reference buys one extra pass.
+     fn evict_one(&mut self, ts: f64, out: Option<&mut Vec<ExpiredFlowEvent>>) {
++        self.ordered_tail_ts = None;
+         loop {
+             let key = self
+                 .eviction_clock
+@@ -493,6 +509,53 @@ impl FlowTracker {
+             return 0;
+         }
+ 
++        let len = self.eviction_clock.len();
++        if len > 0 && len == self.len() && len <= self.max_flows {
++            let sparse = len < self.max_flows / 32;
++            // For a large ordered clock, sample its midpoint. When at least
++            // half the table is due, sequential hash-table retain is cheaper.
++            if self.ordered_tail_ts.is_some()
++                && (sparse
++                    || len < 256
++                    || self
++                        .last_seen(self.eviction_clock[len / 2])
++                        .is_some_and(|mid| now - mid <= self.timeout_secs))
++            {
++                while let Some(&key) = self.eviction_clock.front() {
++                    let ts = self.last_seen(key).expect("tracked clock entry");
++                    if now - ts > self.timeout_secs {
++                        self.eviction_clock.pop_front();
++                        self.remove_flow(key, now, ExpiredFlowReason::Timeout, out.as_deref_mut());
++                    } else {
++                        self.oldest_last_seen = ts;
++                        return len - self.eviction_clock.len();
++                    }
++                }
++                self.oldest_last_seen = f64::INFINITY;
++                self.ordered_tail_ts = Some(f64::NEG_INFINITY);
++                return len;
++            }
++            if sparse {
++                // Even an unordered short clock is cheaper to visit than an
++                // almost empty preallocated hash table.
++                self.retain_clock(|tracker, key| {
++                    let ts = tracker.last_seen(key).expect("tracked clock entry");
++                    if now - ts > tracker.timeout_secs {
++                        tracker.remove_flow(
++                            key,
++                            now,
++                            ExpiredFlowReason::Timeout,
++                            out.as_deref_mut(),
++                        );
++                        None
++                    } else {
++                        Some(ts)
++                    }
++                });
++                return len - self.eviction_clock.len();
++            }
++        }
++
+         let collect = out.is_some();
+         let (stats_expired, stats_evicted) = (&mut self.stats.expired, &mut self.stats.evicted);
+         let mut record_expired =
+@@ -663,14 +726,38 @@ impl FlowTracker {
+         if self.timeout_secs > 0.0 {
+             self.oldest_last_seen = oldest_last_seen;
+         }
+-        if removed > 0 {
+-            let mut clock = std::mem::take(&mut self.eviction_clock);
+-            clock.retain(|key| self.last_seen(*key).is_some());
+-            self.eviction_clock = clock;
++        if removed > 0 && self.max_flows > 0 {
++            self.retain_clock(|tracker, key| tracker.last_seen(key));
+         }
+         removed
+     }
+ 
++    fn retain_clock(&mut self, mut keep: impl FnMut(&mut Self, CompactFlowKey) -> Option<f64>) {
++        let mut clock = std::mem::take(&mut self.eviction_clock);
++        let mut tail = Some(f64::NEG_INFINITY);
++        let mut oldest = f64::INFINITY;
++        clock.retain(|&key| {
++            if let Some(ts) = keep(self, key) {
++                tail = tail.filter(|&prev| ts >= prev).map(|_| ts);
++                oldest = if ts.is_nan() {
++                    f64::NEG_INFINITY
++                } else {
++                    oldest.min(ts)
++                };
++                true
++            } else {
++                false
++            }
++        });
++        if clock.len() == self.len() {
++            self.ordered_tail_ts = tail;
++            self.oldest_last_seen = oldest;
++        } else {
++            self.ordered_tail_ts = None;
++        }
++        self.eviction_clock = clock;
++    }
++
+     pub fn top_flows_by_delta(&mut self, n: usize) -> Vec<FlowDelta> {
+         if n == 0 {
+             return Vec::new();
+diff --git a/src/pipeline/top_flows.rs b/src/pipeline/top_flows.rs
+index 6f4e581..03f0ca8 100644
+--- a/src/pipeline/top_flows.rs
++++ b/src/pipeline/top_flows.rs
+@@ -1,12 +1,34 @@
+ use ahash::AHashMap;
++use std::cmp::Ordering;
++use std::collections::BinaryHeap;
+ 
+ use crate::flow::CompactFlowKey;
+ 
+-#[derive(Debug, Clone, Copy)]
+-struct Counter {
++// Heap entries are lower bounds on the current counters. Hits update only the
++// map. A miss repairs stale minima before replacing the actual smallest flow.
++#[derive(Debug)]
++struct Minimum {
++    key: CompactFlowKey,
+     bytes: u64,
+ }
+ 
++impl PartialEq for Minimum {
++    fn eq(&self, other: &Self) -> bool {
++        self.bytes == other.bytes
++    }
++}
++impl Eq for Minimum {}
++impl PartialOrd for Minimum {
++    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
++        Some(self.cmp(other))
++    }
++}
++impl Ord for Minimum {
++    fn cmp(&self, other: &Self) -> Ordering {
++        other.bytes.cmp(&self.bytes)
++    }
++}
++
+ /// Streaming heavy-hitters tracker for per-tick top-flow estimation.
+ ///
+ /// This uses a compact SpaceSaving-style counter set with fixed capacity so
+@@ -14,7 +36,8 @@ struct Counter {
+ #[derive(Debug)]
+ pub struct SpaceSavingTopFlows {
+     capacity: usize,
+-    counters: AHashMap<CompactFlowKey, Counter>,
++    counters: AHashMap<CompactFlowKey, u64>,
++    minima: BinaryHeap<Minimum>,
+ }
+ 
+ impl SpaceSavingTopFlows {
+@@ -28,6 +51,7 @@ impl SpaceSavingTopFlows {
+         SpaceSavingTopFlows {
+             capacity,
+             counters: AHashMap::with_capacity(capacity),
++            minima: BinaryHeap::new(),
+         }
+     }
+ 
+@@ -38,51 +62,55 @@ impl SpaceSavingTopFlows {
+         }
+ 
+         if let Some(counter) = self.counters.get_mut(key) {
+-            counter.bytes = counter.bytes.saturating_add(bytes);
++            *counter = counter.saturating_add(bytes);
+             return;
+         }
+ 
+         if self.counters.len() < self.capacity {
+-            self.counters.insert(*key, Counter { bytes });
++            self.counters.insert(*key, bytes);
+             return;
+         }
+ 
+-        if let Some(min_key) = self
+-            .counters
+-            .iter()
+-            .min_by_key(|(_, counter)| counter.bytes)
+-            .map(|(key, _)| *key)
+-        {
+-            let min_bytes = self
+-                .counters
+-                .remove(&min_key)
+-                .map(|counter| counter.bytes)
+-                .unwrap_or(0);
+-            self.counters.insert(
+-                *key,
+-                Counter {
+-                    bytes: min_bytes.saturating_add(bytes),
+-                },
++        if self.minima.is_empty() {
++            self.minima.extend(
++                self.counters
++                    .iter()
++                    .map(|(&key, &bytes)| Minimum { key, bytes }),
+             );
+         }
++        loop {
++            let mut min = self.minima.peek_mut().expect("full counter set");
++            let current = self.counters[&min.key];
++            if current != min.bytes {
++                min.bytes = current;
++                continue;
++            }
++            let estimate = current.saturating_add(bytes);
++            self.counters.remove(&min.key);
++            self.counters.insert(*key, estimate);
++            *min = Minimum {
++                key: *key,
++                bytes: estimate,
++            };
++            break;
++        }
+     }
+ 
+     /// Return top-N candidate flow keys and byte counts, then clear state.
+     pub(crate) fn take_top(&mut self, n: usize) -> Vec<(CompactFlowKey, u64)> {
++        self.minima.clear();
+         if n == 0 {
+             self.counters.clear();
+             return Vec::new();
+         }
+ 
+-        let mut top: Vec<(CompactFlowKey, u64)> = self
+-            .counters
+-            .iter()
+-            .map(|(key, counter)| (*key, counter.bytes))
+-            .collect();
++        let mut top: Vec<(CompactFlowKey, u64)> = self.counters.drain().collect();
+ 
++        if n < top.len() {
++            top.select_nth_unstable_by(n, |a, b| b.1.cmp(&a.1));
++            top.truncate(n);
++        }
+         top.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+-        top.truncate(n.min(top.len()));
+-        self.counters.clear();
+         top
+     }
+ }
+@@ -123,6 +151,33 @@ mod tests {
+         assert_eq!(top[0].0, hot);
+     }
+ 
++    #[test]
++    fn replacement_repairs_stale_minima_and_resets_the_window() {
++        let mut hh = SpaceSavingTopFlows::new(1); // 16 counters
++        let flow = |port| key(1, 2, port, 443);
++        for port in 1..=16 {
++            hh.observe(&flow(port), u64::from(port));
++        }
++        hh.observe(&flow(17), 30); // replaces 1 with 31, building the heap
++        for port in 2..=6 {
++            hh.observe(&flow(port), 100);
++        }
++        hh.observe(&flow(18), 1); // 7 is the true minimum, despite five stale roots
++        hh.observe(&flow(2), u64::MAX);
++        assert_eq!(hh.counters.len(), 16);
++        assert!(!hh.counters.contains_key(&flow(7)));
++        assert_eq!(hh.counters[&flow(17)], 31);
++        assert_eq!(hh.counters[&flow(18)], 8);
++        assert_eq!(hh.take_top(2), [(flow(2), u64::MAX), (flow(6), 106)]);
++
++        for port in 1..=17 {
++            hh.observe(&flow(port), 1);
++        }
++        assert!(hh.take_top(0).is_empty());
++        hh.observe(&flow(1), 5);
++        assert_eq!(hh.take_top(1), [(flow(1), 5)]);
++    }
++
+     #[test]
+     fn clears_after_snapshot() {
+         let mut hh = SpaceSavingTopFlows::new(3);
+diff --git a/src/protocol/ethernet.rs b/src/protocol/ethernet.rs
+index 632505e..a17396f 100644
+--- a/src/protocol/ethernet.rs
++++ b/src/protocol/ethernet.rs
+@@ -71,12 +71,23 @@ impl<'a> EthernetHeader<'a> {
+     }
+ }
+ 
++struct MacAddress<'a>(&'a [u8]);
++
++impl fmt::Display for MacAddress<'_> {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        const HEX: &[u8; 16] = b"0123456789abcdef";
++        let mut text = *b"00:00:00:00:00:00";
++        for (pair, &byte) in text.chunks_mut(3).zip(&self.0[..6]) {
++            pair[0] = HEX[usize::from(byte >> 4)];
++            pair[1] = HEX[usize::from(byte & 0x0f)];
++        }
++        f.write_str(std::str::from_utf8(&text).expect("ASCII MAC address"))
++    }
++}
++
+ /// Format a MAC address as xx:xx:xx:xx:xx:xx
+ pub fn format_mac(mac: &[u8]) -> String {
+-    format!(
+-        "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+-        mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
+-    )
++    MacAddress(mac).to_string()
+ }
+ 
+ impl<'a> fmt::Display for EthernetHeader<'a> {
+@@ -84,8 +95,8 @@ impl<'a> fmt::Display for EthernetHeader<'a> {
+         write!(
+             f,
+             "{} -> {} [{}]",
+-            format_mac(self.src_mac()),
+-            format_mac(self.dst_mac()),
++            MacAddress(self.src_mac()),
++            MacAddress(self.dst_mac()),
+             self.ether_type()
+         )
+     }
+diff --git a/src/protocol/tcp.rs b/src/protocol/tcp.rs
+index 52dba98..45041d3 100644
+--- a/src/protocol/tcp.rs
++++ b/src/protocol/tcp.rs
+@@ -149,26 +149,29 @@ impl<'a> TcpHeader<'a> {
+ 
+     /// Format flags as a string like "[SYN, ACK]".
+     pub fn flags_string(&self) -> String {
+-        let mut parts = Vec::new();
+-        if self.syn() {
+-            parts.push("SYN");
+-        }
+-        if self.ack() {
+-            parts.push("ACK");
+-        }
+-        if self.fin() {
+-            parts.push("FIN");
+-        }
+-        if self.rst() {
+-            parts.push("RST");
+-        }
+-        if self.psh() {
+-            parts.push("PSH");
+-        }
+-        if self.urg() {
+-            parts.push("URG");
++        let mut result = String::with_capacity(30);
++        self.write_flags(&mut result).expect("writing to a String");
++        result
++    }
++
++    fn write_flags(&self, out: &mut impl fmt::Write) -> fmt::Result {
++        out.write_char('[')?;
++        let mut separator = "";
++        for (mask, name) in [
++            (flags::SYN, "SYN"),
++            (flags::ACK, "ACK"),
++            (flags::FIN, "FIN"),
++            (flags::RST, "RST"),
++            (flags::PSH, "PSH"),
++            (flags::URG, "URG"),
++        ] {
++            if self.flags_raw() & mask != 0 {
++                out.write_str(separator)?;
++                out.write_str(name)?;
++                separator = ", ";
++            }
+         }
+-        format!("[{}]", parts.join(", "))
++        out.write_char(']')
+     }
+ 
+     /// Window size.
+@@ -204,12 +207,11 @@ impl<'a> TcpHeader<'a> {
+ 
+ impl<'a> fmt::Display for TcpHeader<'a> {
+     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        write!(f, ":{} -> :{} ", self.src_port(), self.dst_port())?;
++        self.write_flags(f)?;
+         write!(
+             f,
+-            ":{} -> :{} {} seq={} ack={} win={}",
+-            self.src_port(),
+-            self.dst_port(),
+-            self.flags_string(),
++            " seq={} ack={} win={}",
+             self.sequence_number(),
+             self.ack_number(),
+             self.window_size()

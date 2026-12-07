@@ -195,115 +195,10 @@ pub fn run(rx: Receiver<WorkerEvent>, handle: AggregatorHandle, config: Aggregat
     let mut tick_start = Instant::now();
     let mut prev_kernel_totals: Option<(u64, u64)> = None;
 
-    loop {
-        let elapsed_ms = tick_start.elapsed().as_millis() as u64;
-        let remaining_ms = tick_deadline_ms.saturating_sub(elapsed_ms).max(1);
-        let timeout_ms = remaining_ms.min(100);
-        match rx.recv_timeout(Duration::from_millis(timeout_ms)) {
-            Ok(event) => match event {
-                WorkerEvent::ShardTick(shard_tick) => {
-                    let idx = shard_tick.shard_id;
-                    if idx < pending_ticks.len() {
-                        accumulate_tick(&mut pending_ticks[idx], shard_tick, max_top_n);
-                    }
-
-                    // Check if all shards have reported.
-                    let all_present = pending_ticks.iter().all(|t| t.is_some());
-                    if all_present {
-                        let elapsed = tick_start.elapsed().as_secs_f64().max(0.001);
-                        let kstats = kernel_tick_stats(&kernel_stats, &mut prev_kernel_totals);
-                        let merged =
-                            merge_ticks(&mut pending_ticks, elapsed, max_top_n, &stats, kstats);
-
-                        metrics::observe_tick(
-                            merged.bytes,
-                            merged.packets,
-                            merged.active_flows,
-                            merged.dispatch_drops,
-                            merged.kernel_drops,
-                            merged.kernel_if_drops,
-                        );
-
-                        // Forward to web dashboard.
-                        #[cfg(feature = "dashboard")]
-                        if let Some(tx) = &web_event_tx {
-                            let stats_tick = aggregated_to_stats_tick(
-                                &merged,
-                                #[cfg(feature = "dashboard")]
-                                web_top_n,
-                                frame_seq.fetch_add(1, Ordering::Relaxed),
-                            );
-                            let _ = tx.try_send(CaptureEvent::Tick(stats_tick));
-                        }
-
-                        // Store for CLI consumption.
-                        {
-                            let mut state = handle.inner.lock().unwrap_or_else(|e| e.into_inner());
-                            state.latest_tick = Some(merged);
-                        }
-
-                        tick_start = Instant::now();
-                    }
-                }
-                _ => {
-                    if let Err(err) = handle_event(
-                        event,
-                        &handle,
-                        #[cfg(feature = "dashboard")]
-                        &web_event_tx,
-                        &mut output_sinks,
-                    ) {
-                        handle_fatal_error(&handle, &running, err, "event handling failed");
-                        // The failed sink disables itself. Finish draining the workers
-                        // so surviving sinks and final accounting are still collected.
-                    }
-                }
-            },
-            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
-                let elapsed_ms = tick_start.elapsed().as_millis() as u64;
-                if elapsed_ms >= tick_deadline_ms && pending_ticks.iter().any(|t| t.is_some()) {
-                    let elapsed = tick_start.elapsed().as_secs_f64().max(0.001);
-                    let kstats = kernel_tick_stats(&kernel_stats, &mut prev_kernel_totals);
-                    let merged =
-                        merge_ticks(&mut pending_ticks, elapsed, max_top_n, &stats, kstats);
-
-                    metrics::observe_tick(
-                        merged.bytes,
-                        merged.packets,
-                        merged.active_flows,
-                        merged.dispatch_drops,
-                        merged.kernel_drops,
-                        merged.kernel_if_drops,
-                    );
-
-                    #[cfg(feature = "dashboard")]
-                    if let Some(tx) = &web_event_tx {
-                        let stats_tick = aggregated_to_stats_tick(
-                            &merged,
-                            #[cfg(feature = "dashboard")]
-                            web_top_n,
-                            frame_seq.fetch_add(1, Ordering::Relaxed),
-                        );
-                        let _ = tx.try_send(CaptureEvent::Tick(stats_tick));
-                    }
-
-                    {
-                        let mut state = handle.inner.lock().unwrap_or_else(|e| e.into_inner());
-                        state.latest_tick = Some(merged);
-                    }
-
-                    tick_start = Instant::now();
-                }
-            }
-            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
-        }
-    }
-
-    // Publish a final partial interval when a shard stops before its peers.
-    if pending_ticks.iter().any(Option::is_some) {
-        let elapsed = tick_start.elapsed().as_secs_f64().max(0.001);
+    let mut publish_tick = |pending: &mut [Option<ShardTick>], started: Instant| {
+        let elapsed = started.elapsed().as_secs_f64().max(0.001);
         let kernel = kernel_tick_stats(&kernel_stats, &mut prev_kernel_totals);
-        let merged = merge_ticks(&mut pending_ticks, elapsed, max_top_n, &stats, kernel);
+        let merged = merge_ticks(pending, elapsed, max_top_n, &stats, kernel);
         metrics::observe_tick(
             merged.bytes,
             merged.packets,
@@ -316,7 +211,6 @@ pub fn run(rx: Receiver<WorkerEvent>, handle: AggregatorHandle, config: Aggregat
         if let Some(tx) = &web_event_tx {
             let tick = aggregated_to_stats_tick(
                 &merged,
-                #[cfg(feature = "dashboard")]
                 web_top_n,
                 frame_seq.fetch_add(1, Ordering::Relaxed),
             );
@@ -327,6 +221,48 @@ pub fn run(rx: Receiver<WorkerEvent>, handle: AggregatorHandle, config: Aggregat
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .latest_tick = Some(merged);
+    };
+
+    loop {
+        let elapsed_ms = tick_start.elapsed().as_millis() as u64;
+        let timeout_ms = tick_deadline_ms.saturating_sub(elapsed_ms).clamp(1, 100);
+        match rx.recv_timeout(Duration::from_millis(timeout_ms)) {
+            Ok(WorkerEvent::ShardTick(tick)) => {
+                if let Some(slot) = pending_ticks.get_mut(tick.shard_id) {
+                    accumulate_tick(slot, tick, max_top_n);
+                }
+                if pending_ticks.iter().all(Option::is_some) {
+                    publish_tick(&mut pending_ticks, tick_start);
+                    tick_start = Instant::now();
+                }
+            }
+            Ok(event) => {
+                if let Err(err) = handle_event(
+                    event,
+                    &handle,
+                    #[cfg(feature = "dashboard")]
+                    &web_event_tx,
+                    &mut output_sinks,
+                ) {
+                    // The failed sink disables itself. Keep draining for the other sinks.
+                    handle_fatal_error(&handle, &running, err, "event handling failed");
+                }
+            }
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
+                if tick_start.elapsed().as_millis() as u64 >= tick_deadline_ms
+                    && pending_ticks.iter().any(Option::is_some)
+                {
+                    publish_tick(&mut pending_ticks, tick_start);
+                    tick_start = Instant::now();
+                }
+            }
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+
+    // Publish a final partial interval when a shard stops before its peers.
+    if pending_ticks.iter().any(Option::is_some) {
+        publish_tick(&mut pending_ticks, tick_start);
     }
 
     handle.append_output_errors(output_sinks.take_errors());
@@ -386,53 +322,7 @@ fn record_shutdown_snapshot(state: &mut AggregatorState, shutdown: ShardShutdown
         );
     }
 
-    state.worker_stats.processed_frames = state
-        .worker_stats
-        .processed_frames
-        .saturating_add(shutdown.stats.processed_frames);
-    state.worker_stats.parsed_packets = state
-        .worker_stats
-        .parsed_packets
-        .saturating_add(shutdown.stats.parsed_packets);
-    state.worker_stats.packets_with_network_header = state
-        .worker_stats
-        .packets_with_network_header
-        .saturating_add(shutdown.stats.packets_with_network_header);
-    state.worker_stats.packets_with_transport_header = state
-        .worker_stats
-        .packets_with_transport_header
-        .saturating_add(shutdown.stats.packets_with_transport_header);
-    state.worker_stats.packet_parse_errors = state
-        .worker_stats
-        .packet_parse_errors
-        .saturating_add(shutdown.stats.packet_parse_errors);
-    state.worker_stats.transport_parse_errors = state
-        .worker_stats
-        .transport_parse_errors
-        .saturating_add(shutdown.stats.transport_parse_errors);
-    state.worker_stats.unsupported_packets = state
-        .worker_stats
-        .unsupported_packets
-        .saturating_add(shutdown.stats.unsupported_packets);
-    state.worker_stats.malformed_or_unsupported_packets = state
-        .worker_stats
-        .malformed_or_unsupported_packets
-        .saturating_add(shutdown.stats.malformed_or_unsupported_packets);
-    state.worker_stats.flows.created = state
-        .worker_stats
-        .flows
-        .created
-        .saturating_add(shutdown.stats.flows.created);
-    state.worker_stats.flows.expired = state
-        .worker_stats
-        .flows
-        .expired
-        .saturating_add(shutdown.stats.flows.expired);
-    state.worker_stats.flows.evicted = state
-        .worker_stats
-        .flows
-        .evicted
-        .saturating_add(shutdown.stats.flows.evicted);
+    state.worker_stats.merge(shutdown.stats);
     state.shard_snapshots[shutdown.shard_id] = Some(shutdown.flows);
 }
 
@@ -614,6 +504,21 @@ mod tests {
         }
     }
 
+    fn test_config(tick_deadline_ms: u64) -> AggregatorRunConfig {
+        AggregatorRunConfig {
+            #[cfg(feature = "dashboard")]
+            web_event_tx: None,
+            max_top_n: 0,
+            #[cfg(feature = "dashboard")]
+            web_top_n: 0,
+            stats: Arc::new(PipelineStats::new()),
+            kernel_stats: Arc::new(KernelPcapStats::new()),
+            tick_deadline_ms,
+            output_sinks: OutputSinks::open(None, None, None),
+            running: Arc::new(AtomicBool::new(true)),
+        }
+    }
+
     #[test]
     fn shutdown_publishes_accumulated_partial_ticks() {
         let (tx, rx) = crossbeam_channel::unbounded();
@@ -629,22 +534,7 @@ mod tests {
         }
         drop(tx);
         let handle = AggregatorHandle::new(2);
-        run(
-            rx,
-            handle.clone(),
-            AggregatorRunConfig {
-                #[cfg(feature = "dashboard")]
-                web_event_tx: None,
-                max_top_n: 0,
-                #[cfg(feature = "dashboard")]
-                web_top_n: 0,
-                stats: Arc::new(PipelineStats::new()),
-                kernel_stats: Arc::new(KernelPcapStats::new()),
-                tick_deadline_ms: 1000,
-                output_sinks: OutputSinks::open(None, None, None),
-                running: Arc::new(AtomicBool::new(true)),
-            },
-        );
+        run(rx, handle.clone(), test_config(1000));
         let tick = handle.take_tick().unwrap();
         assert_eq!((tick.bytes, tick.packets), (300, 2));
     }
@@ -701,105 +591,45 @@ mod tests {
         assert!(pending.iter().all(Option::is_none));
     }
 
-    #[test]
-    fn collects_all_shutdown_snapshots_before_exit() {
-        let (tx, rx) = crossbeam_channel::unbounded::<WorkerEvent>();
+    fn shutdown_snapshot_ports(shards: &[(usize, u16)]) -> Vec<u16> {
+        let (tx, rx) = crossbeam_channel::unbounded();
         let handle = AggregatorHandle::new(2);
-        let stats = Arc::new(PipelineStats::new());
-        let kernel_stats = Arc::new(KernelPcapStats::new());
-        let running = Arc::new(AtomicBool::new(true));
         let thread_handle = handle.clone();
+        let join = std::thread::spawn(move || run(rx, thread_handle, test_config(10)));
 
-        let join = std::thread::spawn(move || {
-            let config = AggregatorRunConfig {
-                #[cfg(feature = "dashboard")]
-                web_event_tx: None,
-                max_top_n: 0,
-                #[cfg(feature = "dashboard")]
-                web_top_n: 0,
-                stats,
-                kernel_stats,
-                tick_deadline_ms: 10,
-                output_sinks: OutputSinks::open(None, None, None),
-                running,
-            };
-            run(rx, thread_handle, config);
-        });
-
-        tx.send(WorkerEvent::Shutdown(ShardShutdown {
-            shard_id: 0,
-            flows: vec![test_snapshot(1001)],
-            stats: WorkerRunStats::default(),
-        }))
-        .unwrap();
-        tx.send(WorkerEvent::Shutdown(ShardShutdown {
-            shard_id: 1,
-            flows: vec![test_snapshot(1002)],
-            stats: WorkerRunStats::default(),
-        }))
-        .unwrap();
+        for &(shard_id, port) in shards {
+            tx.send(WorkerEvent::Shutdown(ShardShutdown {
+                shard_id,
+                flows: vec![test_snapshot(port)],
+                stats: WorkerRunStats::default(),
+            }))
+            .unwrap();
+        }
         drop(tx);
-
         join.join().unwrap();
 
-        let snapshots = handle.take_final_snapshots();
-        assert_eq!(snapshots.len(), 2);
-        let mut ports: Vec<u16> = snapshots.iter().map(|f| f.endpoint_a.port).collect();
+        let mut ports: Vec<_> = handle
+            .take_final_snapshots()
+            .iter()
+            .map(|f| f.endpoint_a.port)
+            .collect();
         ports.sort_unstable();
-        assert_eq!(ports, vec![1001, 1002]);
+        ports
+    }
+
+    #[test]
+    fn collects_all_shutdown_snapshots_before_exit() {
+        assert_eq!(
+            shutdown_snapshot_ports(&[(0, 1001), (1, 1002)]),
+            [1001, 1002]
+        );
     }
 
     #[test]
     fn duplicate_shutdown_snapshot_replaces_same_shard() {
-        let (tx, rx) = crossbeam_channel::unbounded::<WorkerEvent>();
-        let handle = AggregatorHandle::new(2);
-        let stats = Arc::new(PipelineStats::new());
-        let kernel_stats = Arc::new(KernelPcapStats::new());
-        let running = Arc::new(AtomicBool::new(true));
-        let thread_handle = handle.clone();
-
-        let join = std::thread::spawn(move || {
-            let config = AggregatorRunConfig {
-                #[cfg(feature = "dashboard")]
-                web_event_tx: None,
-                max_top_n: 0,
-                #[cfg(feature = "dashboard")]
-                web_top_n: 0,
-                stats,
-                kernel_stats,
-                tick_deadline_ms: 10,
-                output_sinks: OutputSinks::open(None, None, None),
-                running,
-            };
-            run(rx, thread_handle, config);
-        });
-
-        tx.send(WorkerEvent::Shutdown(ShardShutdown {
-            shard_id: 0,
-            flows: vec![test_snapshot(2001)],
-            stats: WorkerRunStats::default(),
-        }))
-        .unwrap();
-        tx.send(WorkerEvent::Shutdown(ShardShutdown {
-            shard_id: 0,
-            flows: vec![test_snapshot(2002)],
-            stats: WorkerRunStats::default(),
-        }))
-        .unwrap();
-        tx.send(WorkerEvent::Shutdown(ShardShutdown {
-            shard_id: 1,
-            flows: vec![test_snapshot(2003)],
-            stats: WorkerRunStats::default(),
-        }))
-        .unwrap();
-        drop(tx);
-
-        join.join().unwrap();
-
-        let snapshots = handle.take_final_snapshots();
-        assert_eq!(snapshots.len(), 2);
-        let mut ports: Vec<u16> = snapshots.iter().map(|f| f.endpoint_a.port).collect();
-        ports.sort_unstable();
-        assert_eq!(ports, vec![2002, 2003]);
+        assert_eq!(
+            shutdown_snapshot_ports(&[(0, 2001), (0, 2002), (1, 2003)]),
+            [2002, 2003]
+        );
     }
 }

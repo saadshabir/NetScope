@@ -21,7 +21,7 @@ docker exec netscope-live-matrix sh -ec \
   'test "$(cat /proc/sys/net/ipv4/ip_forward)" = 0; test "$(cat /proc/sys/net/ipv4/conf/veth-ns-rx/forwarding)" = 0'
 ```
 
-The [Dockerfile](Dockerfile) pins the Rust base-image digest. Debian package versions actually installed are recorded in [runtime-before.json](runtime-before.json); package mirrors can advance, so compare them on a rerun. [host-context.json](host-context.json) records the physical host, guest, container image ID, and background services. Cgroup limits and interface counters are saved in the before/after runtime files. There was no CPU quota or CPU pinning beyond the VM's ten available logical CPUs, and no container memory limit.
+The Dockerfile uses BuildKit to cache APT downloads across rebuilds. The [original benchmark Dockerfile](https://github.com/saadshabir/NetScope/blob/8423998b3c14370328f12ba0f6ff27f0a9f2d117/docs/benchmarks/live-capture/linux-orbstack-2026-11-07/Dockerfile) uses the same pinned Rust base image and package list. Debian package versions actually installed are recorded in [runtime-before.json](runtime-before.json); package mirrors can advance, so compare them on a rerun. [host-context.json](host-context.json) records the physical host, guest, container image ID, and background services. Cgroup limits and interface counters are saved in the before/after runtime files. There was no CPU quota or CPU pinning beyond the VM's ten available logical CPUs, and no container memory limit.
 
 Run each full matrix sequentially only after the forwarding checks succeed. Each command rebuilds/verifies the source and binary, generates the same five-million-packet trace, waits for readiness before each replay, and retains every result:
 

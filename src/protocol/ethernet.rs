@@ -71,12 +71,23 @@ impl<'a> EthernetHeader<'a> {
     }
 }
 
+struct MacAddress<'a>(&'a [u8]);
+
+impl fmt::Display for MacAddress<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut text = *b"00:00:00:00:00:00";
+        for (pair, &byte) in text.chunks_mut(3).zip(&self.0[..6]) {
+            pair[0] = HEX[usize::from(byte >> 4)];
+            pair[1] = HEX[usize::from(byte & 0x0f)];
+        }
+        f.write_str(std::str::from_utf8(&text).expect("ASCII MAC address"))
+    }
+}
+
 /// Format a MAC address as xx:xx:xx:xx:xx:xx
 pub fn format_mac(mac: &[u8]) -> String {
-    format!(
-        "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
-        mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
-    )
+    MacAddress(mac).to_string()
 }
 
 impl<'a> fmt::Display for EthernetHeader<'a> {
@@ -84,8 +95,8 @@ impl<'a> fmt::Display for EthernetHeader<'a> {
         write!(
             f,
             "{} -> {} [{}]",
-            format_mac(self.src_mac()),
-            format_mac(self.dst_mac()),
+            MacAddress(self.src_mac()),
+            MacAddress(self.dst_mac()),
             self.ether_type()
         )
     }

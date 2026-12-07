@@ -60,6 +60,36 @@ pub struct WorkerRunStats {
 }
 
 impl WorkerRunStats {
+    pub(super) fn merge(&mut self, other: Self) {
+        fn add(total: &mut u64, value: u64) {
+            *total = total.saturating_add(value);
+        }
+
+        add(&mut self.processed_frames, other.processed_frames);
+        add(&mut self.parsed_packets, other.parsed_packets);
+        add(
+            &mut self.packets_with_network_header,
+            other.packets_with_network_header,
+        );
+        add(
+            &mut self.packets_with_transport_header,
+            other.packets_with_transport_header,
+        );
+        add(&mut self.packet_parse_errors, other.packet_parse_errors);
+        add(
+            &mut self.transport_parse_errors,
+            other.transport_parse_errors,
+        );
+        add(&mut self.unsupported_packets, other.unsupported_packets);
+        add(
+            &mut self.malformed_or_unsupported_packets,
+            other.malformed_or_unsupported_packets,
+        );
+        add(&mut self.flows.created, other.flows.created);
+        add(&mut self.flows.expired, other.flows.expired);
+        add(&mut self.flows.evicted, other.flows.evicted);
+    }
+
     #[inline]
     fn record_packet_parse(
         &mut self,

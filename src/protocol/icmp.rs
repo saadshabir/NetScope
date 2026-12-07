@@ -52,91 +52,100 @@ impl fmt::Display for IcmpType {
     }
 }
 
-/// Zero-copy ICMP header.
-#[derive(Debug)]
-pub struct IcmpHeader<'a> {
-    data: &'a [u8],
-}
-
-impl<'a> IcmpHeader<'a> {
-    /// Parse an ICMP header from a byte slice.
-    pub fn parse(data: &'a [u8]) -> Result<Self, ParseError> {
-        if data.len() < ICMP_HEADER_LEN {
-            return Err(ParseError::TooShort {
-                expected: ICMP_HEADER_LEN,
-                actual: data.len(),
-            });
+// ICMPv4 and ICMPv6 share the wire layout of the base header and echo fields.
+macro_rules! icmp_header {
+    ($header:ident, $kind:ident, $len:ident) => {
+        /// Zero-copy ICMP header.
+        #[derive(Debug)]
+        pub struct $header<'a> {
+            data: &'a [u8],
         }
-        Ok(IcmpHeader { data })
-    }
 
-    /// ICMP type.
-    #[inline]
-    pub fn icmp_type(&self) -> IcmpType {
-        IcmpType::from(self.data[0])
-    }
-
-    /// ICMP type as raw u8.
-    #[inline]
-    pub fn icmp_type_raw(&self) -> u8 {
-        self.data[0]
-    }
-
-    /// ICMP code.
-    #[inline]
-    pub fn code(&self) -> u8 {
-        self.data[1]
-    }
-
-    /// Checksum.
-    #[inline]
-    pub fn checksum(&self) -> u16 {
-        u16::from_be_bytes([self.data[2], self.data[3]])
-    }
-
-    /// Rest of header (4 bytes, interpretation depends on type/code).
-    #[inline]
-    pub fn rest_of_header(&self) -> &'a [u8] {
-        &self.data[4..8]
-    }
-
-    /// For Echo Request/Reply: identifier.
-    #[inline]
-    pub fn identifier(&self) -> u16 {
-        u16::from_be_bytes([self.data[4], self.data[5]])
-    }
-
-    /// For Echo Request/Reply: sequence number.
-    #[inline]
-    pub fn sequence(&self) -> u16 {
-        u16::from_be_bytes([self.data[6], self.data[7]])
-    }
-
-    /// Payload after the ICMP header.
-    #[inline]
-    pub fn payload(&self) -> &'a [u8] {
-        &self.data[ICMP_HEADER_LEN..]
-    }
-}
-
-impl<'a> fmt::Display for IcmpHeader<'a> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.icmp_type() {
-            IcmpType::EchoRequest | IcmpType::EchoReply => {
-                write!(
-                    f,
-                    "{} id={} seq={}",
-                    self.icmp_type(),
-                    self.identifier(),
-                    self.sequence()
-                )
+        impl<'a> $header<'a> {
+            /// Parse an ICMP header from a byte slice.
+            pub fn parse(data: &'a [u8]) -> Result<Self, ParseError> {
+                if data.len() < $len {
+                    return Err(ParseError::TooShort {
+                        expected: $len,
+                        actual: data.len(),
+                    });
+                }
+                Ok(Self { data })
             }
-            _ => {
-                write!(f, "{} code={}", self.icmp_type(), self.code())
+
+            /// ICMP type.
+            #[inline]
+            pub fn icmp_type(&self) -> $kind {
+                $kind::from(self.data[0])
+            }
+
+            /// ICMP type as raw u8.
+            #[inline]
+            pub fn icmp_type_raw(&self) -> u8 {
+                self.data[0]
+            }
+
+            /// ICMP code.
+            #[inline]
+            pub fn code(&self) -> u8 {
+                self.data[1]
+            }
+
+            /// Checksum.
+            #[inline]
+            pub fn checksum(&self) -> u16 {
+                u16::from_be_bytes([self.data[2], self.data[3]])
+            }
+
+            /// Rest of header (4 bytes, interpretation depends on type/code).
+            #[inline]
+            pub fn rest_of_header(&self) -> &'a [u8] {
+                &self.data[4..8]
+            }
+
+            /// For Echo Request/Reply: identifier.
+            #[inline]
+            pub fn identifier(&self) -> u16 {
+                u16::from_be_bytes([self.data[4], self.data[5]])
+            }
+
+            /// For Echo Request/Reply: sequence number.
+            #[inline]
+            pub fn sequence(&self) -> u16 {
+                u16::from_be_bytes([self.data[6], self.data[7]])
+            }
+
+            /// Payload after the ICMP header.
+            #[inline]
+            pub fn payload(&self) -> &'a [u8] {
+                &self.data[$len..]
             }
         }
-    }
+
+        impl fmt::Display for $header<'_> {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                let kind = self.icmp_type();
+                match kind {
+                    $kind::EchoRequest | $kind::EchoReply => {
+                        write!(
+                            f,
+                            "{} id={} seq={}",
+                            kind,
+                            self.identifier(),
+                            self.sequence()
+                        )
+                    }
+                    _ => {
+                        write!(f, "{} code={}", kind, self.code())
+                    }
+                }
+            }
+        }
+    };
 }
+pub(super) use icmp_header;
+
+icmp_header!(IcmpHeader, IcmpType, ICMP_HEADER_LEN);
 
 #[cfg(test)]
 mod tests {

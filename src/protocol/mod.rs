@@ -415,23 +415,15 @@ pub fn parse_packet_with_linktype(
         }
 
         let tci = u16::from_be_bytes([remaining[0], remaining[1]]);
-        let tag_type = link_ether_type;
         let tag = VlanTag {
             priority: (tci >> 13) as u8,
             dei: (tci >> 12) & 1 == 1,
             vlan_id: tci & 0x0FFF,
         };
 
-        match vlan_stack.as_mut() {
-            Some(stack) => {
-                stack.push_with_type(tag, tag_type);
-            }
-            None => {
-                let mut stack = VlanStack::new();
-                stack.push_with_type(tag, tag_type);
-                vlan_stack = Some(stack);
-            }
-        }
+        vlan_stack
+            .get_or_insert_with(VlanStack::new)
+            .push_with_type(tag, link_ether_type);
 
         ether_type = Some(EtherType::from(u16::from_be_bytes([
             remaining[2],
@@ -528,23 +520,11 @@ fn parse_network_from_ip_payload<'a>(remaining: &'a [u8]) -> NetworkParseResult<
         });
     }
 
-    let parsed = match remaining[0] >> 4 {
-        4 => {
-            let hdr = ipv4::Ipv4Header::parse(remaining)?;
-            let proto = hdr.protocol();
-            let payload = hdr.payload();
-            (Some(NetworkHeader::Ipv4(hdr)), payload, Some(proto))
-        }
-        6 => {
-            let hdr = ipv6::Ipv6Header::parse(remaining)?;
-            let proto = hdr.next_header();
-            let payload = hdr.payload();
-            (Some(NetworkHeader::Ipv6(hdr)), payload, Some(proto))
-        }
-        _ => (None, remaining, None),
-    };
-
-    Ok(parsed)
+    match remaining[0] >> 4 {
+        4 => parse_network_from_ether_type(EtherType::Ipv4, remaining),
+        6 => parse_network_from_ether_type(EtherType::Ipv6, remaining),
+        _ => Ok((None, remaining, None)),
+    }
 }
 
 #[inline]

@@ -88,6 +88,9 @@ pub struct FlowTracker {
     // it, allowing subsequent active-only expiry checks to avoid a table scan.
     oldest_last_seen: f64,
     eviction_clock: VecDeque<CompactFlowKey>,
+    // After a sweep finds the clock in last-seen order, the head gives the
+    // next expiry. The tail timestamp lets new arrivals preserve that proof.
+    ordered_tail_ts: Option<f64>,
     track_rtt: bool,
     track_retrans: bool,
     track_out_of_order: bool,
@@ -135,6 +138,7 @@ impl FlowTracker {
             web_interval: 0,
             oldest_last_seen: f64::INFINITY,
             eviction_clock: VecDeque::new(),
+            ordered_tail_ts: None,
             track_rtt,
             track_retrans,
             track_out_of_order,
@@ -381,6 +385,17 @@ impl FlowTracker {
                 self.eviction_clock.push_back(compact_key);
             }
         }
+        if let Some(tail) = self.ordered_tail_ts {
+            // A refresh elsewhere in the queue, tuple replacement, or late
+            // arrival may invalidate the order. A later sweep can recover it.
+            self.ordered_tail_ts = if is_new && !reused {
+                (ts >= tail).then_some(ts)
+            } else if self.eviction_clock.back() == Some(&compact_key) {
+                Some(tail.max(ts))
+            } else {
+                None
+            };
+        }
     }
 
     fn last_seen(&self, key: CompactFlowKey) -> Option<f64> {
@@ -398,6 +413,7 @@ impl FlowTracker {
     // A bounded second-chance clock keeps recently used flows without sorting
     // the entire table for every insert. Each reference buys one extra pass.
     fn evict_one(&mut self, ts: f64, out: Option<&mut Vec<ExpiredFlowEvent>>) {
+        self.ordered_tail_ts = None;
         loop {
             let key = self
                 .eviction_clock
@@ -491,6 +507,53 @@ impl FlowTracker {
             && (self.max_flows == 0 || self.len() <= self.max_flows)
         {
             return 0;
+        }
+
+        let len = self.eviction_clock.len();
+        if len > 0 && len == self.len() && len <= self.max_flows {
+            let sparse = len < self.max_flows / 32;
+            // For a large ordered clock, sample its midpoint. When at least
+            // half the table is due, sequential hash-table retain is cheaper.
+            if self.ordered_tail_ts.is_some()
+                && (sparse
+                    || len < 256
+                    || self
+                        .last_seen(self.eviction_clock[len / 2])
+                        .is_some_and(|mid| now - mid <= self.timeout_secs))
+            {
+                while let Some(&key) = self.eviction_clock.front() {
+                    let ts = self.last_seen(key).expect("tracked clock entry");
+                    if now - ts > self.timeout_secs {
+                        self.eviction_clock.pop_front();
+                        self.remove_flow(key, now, ExpiredFlowReason::Timeout, out.as_deref_mut());
+                    } else {
+                        self.oldest_last_seen = ts;
+                        return len - self.eviction_clock.len();
+                    }
+                }
+                self.oldest_last_seen = f64::INFINITY;
+                self.ordered_tail_ts = Some(f64::NEG_INFINITY);
+                return len;
+            }
+            if sparse {
+                // Even an unordered short clock is cheaper to visit than an
+                // almost empty preallocated hash table.
+                self.retain_clock(|tracker, key| {
+                    let ts = tracker.last_seen(key).expect("tracked clock entry");
+                    if now - ts > tracker.timeout_secs {
+                        tracker.remove_flow(
+                            key,
+                            now,
+                            ExpiredFlowReason::Timeout,
+                            out.as_deref_mut(),
+                        );
+                        None
+                    } else {
+                        Some(ts)
+                    }
+                });
+                return len - self.eviction_clock.len();
+            }
         }
 
         let collect = out.is_some();
@@ -663,12 +726,36 @@ impl FlowTracker {
         if self.timeout_secs > 0.0 {
             self.oldest_last_seen = oldest_last_seen;
         }
-        if removed > 0 {
-            let mut clock = std::mem::take(&mut self.eviction_clock);
-            clock.retain(|key| self.last_seen(*key).is_some());
-            self.eviction_clock = clock;
+        if removed > 0 && self.max_flows > 0 {
+            self.retain_clock(|tracker, key| tracker.last_seen(key));
         }
         removed
+    }
+
+    fn retain_clock(&mut self, mut keep: impl FnMut(&mut Self, CompactFlowKey) -> Option<f64>) {
+        let mut clock = std::mem::take(&mut self.eviction_clock);
+        let mut tail = Some(f64::NEG_INFINITY);
+        let mut oldest = f64::INFINITY;
+        clock.retain(|&key| {
+            if let Some(ts) = keep(self, key) {
+                tail = tail.filter(|&prev| ts >= prev).map(|_| ts);
+                oldest = if ts.is_nan() {
+                    f64::NEG_INFINITY
+                } else {
+                    oldest.min(ts)
+                };
+                true
+            } else {
+                false
+            }
+        });
+        if clock.len() == self.len() {
+            self.ordered_tail_ts = tail;
+            self.oldest_last_seen = oldest;
+        } else {
+            self.ordered_tail_ts = None;
+        }
+        self.eviction_clock = clock;
     }
 
     pub fn top_flows_by_delta(&mut self, n: usize) -> Vec<FlowDelta> {
