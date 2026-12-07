@@ -6,6 +6,8 @@
 use crate::packet_format;
 use crate::protocol::{self, LinkHeader, NetworkHeader, ParsedPacket, TransportHeader, ethernet};
 
+use std::fmt::Write as _;
+
 fn build_packet_summary_line(
     index: u64,
     timestamp: f64,
@@ -16,7 +18,8 @@ fn build_packet_summary_line(
     let ts = packet_format::format_timestamp(timestamp);
 
     // Build the summary line
-    let mut summary = format!("#{:<6} {} Link: {}", index, ts, packet.link);
+    let mut summary = String::with_capacity(192);
+    let _ = write!(summary, "#{:<6} {} Link: {}", index, ts, packet.link);
 
     // VLAN info
     if let Some(vlan) = &packet.vlan_stack {
@@ -27,7 +30,7 @@ fn build_packet_summary_line(
                 if idx > 0 {
                     summary.push('/');
                 }
-                summary.push_str(&tag.vlan_id.to_string());
+                let _ = write!(summary, "{}", tag.vlan_id);
             }
             if vlan.is_truncated() {
                 summary.push_str(" (truncated)");
@@ -39,13 +42,13 @@ fn build_packet_summary_line(
     if let Some(net) = &packet.network {
         match net {
             NetworkHeader::Ipv4(hdr) => {
-                summary.push_str(&format!(" | IPv4: {}", hdr));
+                let _ = write!(summary, " | IPv4: {}", hdr);
             }
             NetworkHeader::Ipv6(hdr) => {
-                summary.push_str(&format!(" | IPv6: {}", hdr));
+                let _ = write!(summary, " | IPv6: {}", hdr);
             }
             NetworkHeader::Arp(hdr) => {
-                summary.push_str(&format!(" | ARP: {}", hdr));
+                let _ = write!(summary, " | ARP: {}", hdr);
             }
         }
     }
@@ -54,35 +57,35 @@ fn build_packet_summary_line(
     if let Some(transport) = &packet.transport {
         match transport {
             TransportHeader::Tcp(hdr) => {
-                summary.push_str(&format!(" | TCP {}", hdr));
+                let _ = write!(summary, " | TCP {}", hdr);
                 if let Some(tls) = tls {
-                    summary.push_str(&format!(" | TLS ClientHello sni={}", tls.sni));
+                    let _ = write!(summary, " | TLS ClientHello sni={}", tls.sni);
                 }
             }
             TransportHeader::Udp(hdr) => {
-                summary.push_str(&format!(" | UDP {}", hdr));
+                let _ = write!(summary, " | UDP {}", hdr);
                 if let Some(dns) = dns {
-                    summary.push_str(&format!(" | DNS {}", protocol::dns::brief_summary(dns)));
+                    let _ = write!(summary, " | DNS {}", protocol::dns::brief_summary(dns));
                 }
             }
             TransportHeader::Icmp(hdr) => {
-                summary.push_str(&format!(" | ICMP {}", hdr));
+                let _ = write!(summary, " | ICMP {}", hdr);
             }
             TransportHeader::Icmpv6(hdr) => {
-                summary.push_str(&format!(" | ICMPv6 {}", hdr));
+                let _ = write!(summary, " | ICMPv6 {}", hdr);
             }
         }
     }
 
     if let Some(error) = &packet.transport_parse_error {
-        summary.push_str(&format!(" | malformed transport: {}", error));
+        let _ = write!(summary, " | malformed transport: {}", error);
     } else if packet.unsupported {
         summary.push_str(" | unsupported protocol payload");
     }
 
     // Payload size
     if !packet.payload.is_empty() {
-        summary.push_str(&format!(" | payload: {} bytes", packet.payload.len()));
+        let _ = write!(summary, " | payload: {} bytes", packet.payload.len());
     }
 
     summary

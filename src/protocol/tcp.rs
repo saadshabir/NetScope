@@ -149,26 +149,29 @@ impl<'a> TcpHeader<'a> {
 
     /// Format flags as a string like "[SYN, ACK]".
     pub fn flags_string(&self) -> String {
-        let mut parts = Vec::new();
-        if self.syn() {
-            parts.push("SYN");
+        let mut result = String::with_capacity(30);
+        self.write_flags(&mut result).expect("writing to a String");
+        result
+    }
+
+    fn write_flags(&self, out: &mut impl fmt::Write) -> fmt::Result {
+        out.write_char('[')?;
+        let mut separator = "";
+        for (mask, name) in [
+            (flags::SYN, "SYN"),
+            (flags::ACK, "ACK"),
+            (flags::FIN, "FIN"),
+            (flags::RST, "RST"),
+            (flags::PSH, "PSH"),
+            (flags::URG, "URG"),
+        ] {
+            if self.flags_raw() & mask != 0 {
+                out.write_str(separator)?;
+                out.write_str(name)?;
+                separator = ", ";
+            }
         }
-        if self.ack() {
-            parts.push("ACK");
-        }
-        if self.fin() {
-            parts.push("FIN");
-        }
-        if self.rst() {
-            parts.push("RST");
-        }
-        if self.psh() {
-            parts.push("PSH");
-        }
-        if self.urg() {
-            parts.push("URG");
-        }
-        format!("[{}]", parts.join(", "))
+        out.write_char(']')
     }
 
     /// Window size.
@@ -204,12 +207,11 @@ impl<'a> TcpHeader<'a> {
 
 impl<'a> fmt::Display for TcpHeader<'a> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, ":{} -> :{} ", self.src_port(), self.dst_port())?;
+        self.write_flags(f)?;
         write!(
             f,
-            ":{} -> :{} {} seq={} ack={} win={}",
-            self.src_port(),
-            self.dst_port(),
-            self.flags_string(),
+            " seq={} ack={} win={}",
             self.sequence_number(),
             self.ack_number(),
             self.window_size()

@@ -27,41 +27,38 @@ pub(crate) use tcp::{SeqStatus, TcpFlags, TcpSeqTracker, tcp_sequence_len};
 /// Returns `None` for packets that are not trackable flows (non-IP,
 /// non-initial fragments, or unsupported transport protocols).
 pub fn flow_key_from_packet(packet: &ParsedPacket<'_>) -> Option<FlowKey> {
-    let (src_ip, dst_ip, skip_flow) = match &packet.network {
-        Some(NetworkHeader::Ipv4(hdr)) => {
-            let skip = hdr.fragment_offset() != 0;
-            (IpAddr::V4(hdr.src_addr()), IpAddr::V4(hdr.dst_addr()), skip)
+    let (protocol, src, dst) = packet_endpoints(packet)?;
+    Some(FlowKey::new(protocol, src, dst).0)
+}
+
+pub(crate) fn packet_endpoints(
+    packet: &ParsedPacket<'_>,
+) -> Option<(FlowProtocol, Endpoint, Endpoint)> {
+    let (src, dst) = match packet.network.as_ref()? {
+        NetworkHeader::Ipv4(h) if h.fragment_offset() == 0 => {
+            (IpAddr::V4(h.src_addr()), IpAddr::V4(h.dst_addr()))
         }
-        Some(NetworkHeader::Ipv6(hdr)) => (
-            IpAddr::V6(hdr.src_addr()),
-            IpAddr::V6(hdr.dst_addr()),
-            hdr.is_non_initial_fragment(),
-        ),
-        Some(NetworkHeader::Arp(_)) => return None,
-        None => return None,
-    };
-
-    if skip_flow {
-        return None;
-    }
-
-    let (src_port, dst_port, protocol) = match &packet.transport {
-        Some(TransportHeader::Tcp(hdr)) => (hdr.src_port(), hdr.dst_port(), FlowProtocol::Tcp),
-        Some(TransportHeader::Udp(hdr)) => (hdr.src_port(), hdr.dst_port(), FlowProtocol::Udp),
+        NetworkHeader::Ipv6(h) if !h.is_non_initial_fragment() => {
+            (IpAddr::V6(h.src_addr()), IpAddr::V6(h.dst_addr()))
+        }
         _ => return None,
     };
-
-    let src = Endpoint {
-        ip: src_ip,
-        port: src_port,
+    let (protocol, src_port, dst_port) = match packet.transport.as_ref()? {
+        TransportHeader::Tcp(h) => (FlowProtocol::Tcp, h.src_port(), h.dst_port()),
+        TransportHeader::Udp(h) => (FlowProtocol::Udp, h.src_port(), h.dst_port()),
+        _ => return None,
     };
-    let dst = Endpoint {
-        ip: dst_ip,
-        port: dst_port,
-    };
-
-    let (key, _) = FlowKey::new(protocol, src, dst);
-    Some(key)
+    Some((
+        protocol,
+        Endpoint {
+            ip: src,
+            port: src_port,
+        },
+        Endpoint {
+            ip: dst,
+            port: dst_port,
+        },
+    ))
 }
 
 pub(crate) fn flow_compact_key_from_packet(packet: &ParsedPacket<'_>) -> Option<CompactFlowKey> {
@@ -254,6 +251,76 @@ mod tests {
                 assert_eq!(tracker.stats().created, 9);
                 assert_eq!(tracker.stats().evicted, 3);
             }
+        }
+    }
+
+    #[test]
+    fn scattered_timeouts_preserve_refreshed_flows_and_clock_order() {
+        for deep in [false, true] {
+            let mut tracker = FlowTracker::new(10.0, 512, deep, deep, deep);
+            let mut events = Vec::new();
+            let mut observe = |tracker: &mut FlowTracker, port: u16, ts| {
+                let frame = clock_test_frame(port.is_multiple_of(2), port, false);
+                let parsed = parse_packet_with_linktype(&frame, LinkType::Ethernet).unwrap();
+                tracker.observe_collect(ts, frame.len() as u64, &parsed, &mut events);
+            };
+            for port in 1000..1512 {
+                // Insert older timestamps after newer ones within the eviction clock.
+                observe(
+                    &mut tracker,
+                    port,
+                    if port.is_multiple_of(2) { 2.0 } else { 1.0 },
+                );
+            }
+            for port in (1000..1512).step_by(7) {
+                observe(&mut tracker, port, 10.0);
+            }
+            assert_eq!(tracker.expire_at(20.0, None), 512 - 74);
+            assert_eq!(tracker.len(), 74);
+            // Refill and force a full second-chance rotation after expiry.
+            for port in 2000..=2438 {
+                observe(&mut tracker, port, 20.0);
+            }
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].reason, ExpiredFlowReason::Eviction);
+            assert_eq!(events[0].flow.endpoint_a.port, 1000);
+            assert_eq!(tracker.expire_at(20.5, Some(&mut events)), 73);
+            assert!(events[1..].iter().all(|e| e.flow.packets_total == 2));
+            assert_eq!(tracker.len(), 439);
+        }
+    }
+
+    #[test]
+    fn late_arrivals_expire_even_behind_a_recent_clock_head() {
+        for deep in [false, true] {
+            let mut tracker = FlowTracker::new(10.0, 512, deep, deep, deep);
+            for port in 1000..1100 {
+                let frame = clock_test_frame(false, port, false);
+                let parsed = parse_packet_with_linktype(&frame, LinkType::Ethernet).unwrap();
+                tracker.observe(if port == 1000 { 1.0 } else { 12.0 }, 54, &parsed);
+            }
+            assert_eq!(tracker.expire_at(12.0, None), 1);
+            let late = clock_test_frame(true, 1100, false);
+            tracker.observe(
+                2.0,
+                74,
+                &parse_packet_with_linktype(&late, LinkType::Ethernet).unwrap(),
+            );
+            assert_eq!(tracker.expire_at(12.0, None), 0); // exactly at the timeout
+            let mut events = Vec::new();
+            assert_eq!(tracker.expire_at(12.125, Some(&mut events)), 1);
+            assert_eq!(events[0].flow.endpoint_a.port, 1100);
+            assert_eq!(tracker.len(), 99);
+            // Refresh the front without moving it in eviction order. Expiry
+            // must still reach the older flows now sitting behind it.
+            let head = clock_test_frame(false, 1001, false);
+            tracker.observe(
+                20.0,
+                54,
+                &parse_packet_with_linktype(&head, LinkType::Ethernet).unwrap(),
+            );
+            assert_eq!(tracker.expire_at(22.125, None), 98);
+            assert_eq!(tracker.snapshot()[0].endpoint_a.port, 1001);
         }
     }
 

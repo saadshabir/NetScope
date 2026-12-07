@@ -17,6 +17,8 @@ from typing import BinaryIO
 ROOT = Path(__file__).resolve().parents[2]
 SEED = 0x4E455453434F5045
 BASE_TIMESTAMP = 1_800_000_000
+# macOS libpcap reads classic-PCAP timestamp seconds as a signed 32-bit integer.
+MAX_PCAP_SECONDS = 2**31 - 1
 PCAP_GLOBAL_HEADER = struct.pack("<IHHIIII", 0xA1B2C3D4, 2, 4, 0, 0, 65535, 1)
 DEST_MAC = bytes.fromhex("020000000001")
 SRC_MAC = bytes.fromhex("020000000002")
@@ -236,7 +238,9 @@ def _write_packet(file: BinaryIO, frame: bytes, index: int, spacing_us: int) -> 
     file.write(frame)
 
 
-def generate_workload(name: str, packet_count: int, output: Path) -> dict:
+def generate_workload(
+    name: str, packet_count: int, output: Path, *, spacing_us: int | None = None
+) -> dict:
     if name not in WORKLOADS:
         raise ValueError(f"unknown workload {name!r}; choose from {', '.join(WORKLOADS)}")
     if packet_count < 1:
@@ -250,7 +254,13 @@ def generate_workload(name: str, packet_count: int, output: Path) -> dict:
     wire_bytes = 0
     digest = hashlib.sha256()
     digest.update(PCAP_GLOBAL_HEADER)
-    spacing_us = 1 if name in {"high-cardinality", "analysis-heavy"} else 10
+    if spacing_us is None:
+        spacing_us = 1 if name in {"high-cardinality", "analysis-heavy"} else 10
+    if spacing_us < 0:
+        raise ValueError("spacing must be nonnegative")
+    last_offset_us = (packet_count - 1) * spacing_us
+    if BASE_TIMESTAMP + last_offset_us // 1_000_000 > MAX_PCAP_SECONDS:
+        raise ValueError(f"final packet timestamp exceeds Unix second {MAX_PCAP_SECONDS}")
 
     output.parent.mkdir(parents=True, exist_ok=True)
     temporary = output.with_suffix(output.suffix + ".tmp")
@@ -310,8 +320,7 @@ def generate_workload(name: str, packet_count: int, output: Path) -> dict:
         "flow_cardinality_definition": "Distinct IPv4 five-tuples for TCP and UDP packets; ICMP does not create tracked flows.",
         "timestamp_spacing_microseconds": spacing_us,
         "timestamp_start_unix_seconds": BASE_TIMESTAMP,
-        "timestamp_end_unix_seconds": BASE_TIMESTAMP
-        + ((packet_count - 1) * spacing_us) / 1_000_000,
+        "timestamp_end_unix_seconds": BASE_TIMESTAMP + last_offset_us / 1_000_000,
     }
     manifest_path = output.with_suffix(output.suffix + ".manifest.json")
     manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
@@ -327,6 +336,7 @@ def main() -> int:
         "--counts",
         help="comma-separated packet counts, for example 10000,100000,1000000,5000000",
     )
+    parser.add_argument("--spacing-us", type=int, help="capture-time spacing between packets in microseconds")
     args = parser.parse_args()
 
     names = list(WORKLOADS) if args.workload == "all" else [args.workload]
@@ -344,7 +354,10 @@ def main() -> int:
     for name in names:
         for packet_count in counts:
             trace = args.output_dir / f"{name}-{packet_count}.pcap"
-            manifest = generate_workload(name, packet_count, trace)
+            try:
+                manifest = generate_workload(name, packet_count, trace, spacing_us=args.spacing_us)
+            except ValueError as error:
+                parser.error(str(error))
             print(
                 f"{name}: {manifest['packet_count']:,} packets, "
                 f"{manifest['wire_bytes']:,} wire bytes, sha256={manifest['pcap_sha256']}"

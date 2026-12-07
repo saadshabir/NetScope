@@ -101,191 +101,100 @@ impl fmt::Display for FlowKey {
 
 impl FlowKey {
     pub fn new(protocol: FlowProtocol, src: Endpoint, dst: Endpoint) -> (Self, FlowDirection) {
-        let src_key = endpoint_key(&src);
-        let dst_key = endpoint_key(&dst);
-        if src_key <= dst_key {
-            (
-                FlowKey {
-                    protocol,
-                    a: src,
-                    b: dst,
-                },
-                FlowDirection::AtoB,
-            )
+        let (a, b, direction) = if (src.ip, src.port) <= (dst.ip, dst.port) {
+            (src, dst, FlowDirection::AtoB)
         } else {
-            (
-                FlowKey {
-                    protocol,
-                    a: dst,
-                    b: src,
-                },
-                FlowDirection::BtoA,
-            )
-        }
+            (dst, src, FlowDirection::BtoA)
+        };
+        (FlowKey { protocol, a, b }, direction)
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(C)]
-pub(crate) struct FlowKeyV4 {
-    a_ip: u32,
-    b_ip: u32,
+pub(crate) struct PackedFlowKey<A> {
+    a_ip: A,
+    b_ip: A,
     a_port: u16,
     b_port: u16,
     proto: u8,
     _pad: [u8; 3],
+}
+
+pub(crate) type FlowKeyV4 = PackedFlowKey<u32>;
+pub(crate) type FlowKeyV6 = PackedFlowKey<[u8; 16]>;
+
+impl<A: Ord> PackedFlowKey<A> {
+    fn from_ordered(protocol: FlowProtocol, a: (A, u16), b: (A, u16)) -> Self {
+        Self {
+            a_ip: a.0,
+            b_ip: b.0,
+            a_port: a.1,
+            b_port: b.1,
+            proto: protocol.as_u8(),
+            _pad: [0; 3],
+        }
+    }
+
+    #[inline]
+    fn from_endpoints(
+        protocol: FlowProtocol,
+        src: (A, u16),
+        dst: (A, u16),
+    ) -> (Self, FlowDirection) {
+        if src <= dst {
+            (Self::from_ordered(protocol, src, dst), FlowDirection::AtoB)
+        } else {
+            (Self::from_ordered(protocol, dst, src), FlowDirection::BtoA)
+        }
+    }
+
+    fn expand(self, ip: impl Fn(A) -> IpAddr) -> FlowKey {
+        FlowKey {
+            protocol: FlowProtocol::from_u8_compact(self.proto),
+            a: Endpoint {
+                ip: ip(self.a_ip),
+                port: self.a_port,
+            },
+            b: Endpoint {
+                ip: ip(self.b_ip),
+                port: self.b_port,
+            },
+        }
+    }
 }
 
 impl FlowKeyV4 {
     #[inline]
     pub(crate) fn new(
         protocol: FlowProtocol,
-        src_ip: std::net::Ipv4Addr,
+        src: std::net::Ipv4Addr,
         src_port: u16,
-        dst_ip: std::net::Ipv4Addr,
+        dst: std::net::Ipv4Addr,
         dst_port: u16,
     ) -> (Self, FlowDirection) {
-        let src = (u32::from_be_bytes(src_ip.octets()), src_port);
-        let dst = (u32::from_be_bytes(dst_ip.octets()), dst_port);
-        if src <= dst {
-            (
-                FlowKeyV4 {
-                    a_ip: src.0,
-                    b_ip: dst.0,
-                    a_port: src.1,
-                    b_port: dst.1,
-                    proto: protocol.as_u8(),
-                    _pad: [0; 3],
-                },
-                FlowDirection::AtoB,
-            )
-        } else {
-            (
-                FlowKeyV4 {
-                    a_ip: dst.0,
-                    b_ip: src.0,
-                    a_port: dst.1,
-                    b_port: src.1,
-                    proto: protocol.as_u8(),
-                    _pad: [0; 3],
-                },
-                FlowDirection::BtoA,
-            )
-        }
+        Self::from_endpoints(protocol, (src.into(), src_port), (dst.into(), dst_port))
     }
 
-    #[inline]
-    pub(crate) fn from_flow_key(key: &FlowKey) -> Option<Self> {
-        let (a, b) = match (key.a.ip, key.b.ip) {
-            (IpAddr::V4(a), IpAddr::V4(b)) => (a, b),
-            _ => return None,
-        };
-        Some(FlowKeyV4 {
-            a_ip: u32::from_be_bytes(a.octets()),
-            b_ip: u32::from_be_bytes(b.octets()),
-            a_port: key.a.port,
-            b_port: key.b.port,
-            proto: key.protocol.as_u8(),
-            _pad: [0; 3],
-        })
-    }
-
-    #[inline]
     pub(crate) fn to_flow_key(self) -> FlowKey {
-        let protocol = FlowProtocol::from_u8_compact(self.proto);
-        FlowKey {
-            protocol,
-            a: Endpoint {
-                ip: IpAddr::V4(std::net::Ipv4Addr::from(self.a_ip.to_be_bytes())),
-                port: self.a_port,
-            },
-            b: Endpoint {
-                ip: IpAddr::V4(std::net::Ipv4Addr::from(self.b_ip.to_be_bytes())),
-                port: self.b_port,
-            },
-        }
+        self.expand(|ip| IpAddr::V4(ip.into()))
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[repr(C)]
-pub(crate) struct FlowKeyV6 {
-    a_ip: [u8; 16],
-    b_ip: [u8; 16],
-    a_port: u16,
-    b_port: u16,
-    proto: u8,
-    _pad: [u8; 3],
 }
 
 impl FlowKeyV6 {
     #[inline]
     pub(crate) fn new(
         protocol: FlowProtocol,
-        src_ip: std::net::Ipv6Addr,
+        src: std::net::Ipv6Addr,
         src_port: u16,
-        dst_ip: std::net::Ipv6Addr,
+        dst: std::net::Ipv6Addr,
         dst_port: u16,
     ) -> (Self, FlowDirection) {
-        let src = (src_ip.octets(), src_port);
-        let dst = (dst_ip.octets(), dst_port);
-        if src <= dst {
-            (
-                FlowKeyV6 {
-                    a_ip: src.0,
-                    b_ip: dst.0,
-                    a_port: src.1,
-                    b_port: dst.1,
-                    proto: protocol.as_u8(),
-                    _pad: [0; 3],
-                },
-                FlowDirection::AtoB,
-            )
-        } else {
-            (
-                FlowKeyV6 {
-                    a_ip: dst.0,
-                    b_ip: src.0,
-                    a_port: dst.1,
-                    b_port: src.1,
-                    proto: protocol.as_u8(),
-                    _pad: [0; 3],
-                },
-                FlowDirection::BtoA,
-            )
-        }
+        Self::from_endpoints(protocol, (src.octets(), src_port), (dst.octets(), dst_port))
     }
 
-    #[inline]
-    pub(crate) fn from_flow_key(key: &FlowKey) -> Option<Self> {
-        let (a, b) = match (key.a.ip, key.b.ip) {
-            (IpAddr::V6(a), IpAddr::V6(b)) => (a, b),
-            _ => return None,
-        };
-        Some(FlowKeyV6 {
-            a_ip: a.octets(),
-            b_ip: b.octets(),
-            a_port: key.a.port,
-            b_port: key.b.port,
-            proto: key.protocol.as_u8(),
-            _pad: [0; 3],
-        })
-    }
-
-    #[inline]
     pub(crate) fn to_flow_key(self) -> FlowKey {
-        let protocol = FlowProtocol::from_u8_compact(self.proto);
-        FlowKey {
-            protocol,
-            a: Endpoint {
-                ip: IpAddr::V6(std::net::Ipv6Addr::from(self.a_ip)),
-                port: self.a_port,
-            },
-            b: Endpoint {
-                ip: IpAddr::V6(std::net::Ipv6Addr::from(self.b_ip)),
-                port: self.b_port,
-            },
-        }
+        self.expand(|ip| IpAddr::V6(ip.into()))
     }
 }
 
@@ -298,13 +207,19 @@ pub(crate) enum CompactFlowKey {
 impl CompactFlowKey {
     #[inline]
     pub(crate) fn from_flow_key(key: &FlowKey) -> Option<Self> {
-        if let Some(v4) = FlowKeyV4::from_flow_key(key) {
-            return Some(CompactFlowKey::V4(v4));
+        match (key.a.ip, key.b.ip) {
+            (IpAddr::V4(a), IpAddr::V4(b)) => Some(Self::V4(FlowKeyV4::from_ordered(
+                key.protocol,
+                (a.into(), key.a.port),
+                (b.into(), key.b.port),
+            ))),
+            (IpAddr::V6(a), IpAddr::V6(b)) => Some(Self::V6(FlowKeyV6::from_ordered(
+                key.protocol,
+                (a.octets(), key.a.port),
+                (b.octets(), key.b.port),
+            ))),
+            _ => None,
         }
-        if let Some(v6) = FlowKeyV6::from_flow_key(key) {
-            return Some(CompactFlowKey::V6(v6));
-        }
-        None
     }
 
     #[inline]
@@ -313,22 +228,6 @@ impl CompactFlowKey {
             CompactFlowKey::V4(key) => key.to_flow_key(),
             CompactFlowKey::V6(key) => key.to_flow_key(),
         }
-    }
-}
-
-fn endpoint_key(endpoint: &Endpoint) -> (u8, [u8; 16], u16) {
-    let (version, addr) = ip_key(endpoint.ip);
-    (version, addr, endpoint.port)
-}
-
-fn ip_key(ip: IpAddr) -> (u8, [u8; 16]) {
-    match ip {
-        IpAddr::V4(addr) => {
-            let mut bytes = [0u8; 16];
-            bytes[12..].copy_from_slice(&addr.octets());
-            (4, bytes)
-        }
-        IpAddr::V6(addr) => (6, addr.octets()),
     }
 }
 
@@ -349,7 +248,10 @@ mod tests {
                 port: 443,
             },
         };
-        FlowKeyV4::from_flow_key(&key).expect("v4 flow key should compact")
+        match CompactFlowKey::from_flow_key(&key) {
+            Some(CompactFlowKey::V4(key)) => key,
+            _ => panic!("expected IPv4 key"),
+        }
     }
 
     fn sample_v6_compact_key() -> FlowKeyV6 {
@@ -364,7 +266,10 @@ mod tests {
                 port: 443,
             },
         };
-        FlowKeyV6::from_flow_key(&key).expect("v6 flow key should compact")
+        match CompactFlowKey::from_flow_key(&key) {
+            Some(CompactFlowKey::V6(key)) => key,
+            _ => panic!("expected IPv6 key"),
+        }
     }
 
     #[cfg(debug_assertions)]

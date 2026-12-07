@@ -10,6 +10,41 @@ This page documents NetScope's offline benchmark system, optimization measuremen
 
 ## Results
 
+### 2026-12-05 offline flow expiry and reporting
+
+The expiry comparison replays 70,000 distinct flows, one new flow per capture-second. With a four-hour timeout, the table retains 14,401 flows at steady state and one flow expires at each subsequent checkpoint. Both builds processed every frame and expired 55,599 flows. In a baseline CPU profile of the first 34,000 frames, 750 of 752 main-thread samples were in flow expiry. The bounded tracker now checks the front of its eviction queue when it has established that flows are ordered by last-seen time. Late arrivals and updates can invalidate that order. Sparse unordered queues are scanned directly, and large batches of expired flows can still use a sequential table sweep.
+
+The pipeline keeps a minimum heap for its SpaceSaving counters once they fill. Packet summary formatting writes protocol fields into one string, and inline statistics use differences between cumulative packet and byte counts at each tick.
+
+The baseline was commit `3df99fba267a28c6a6de0f44ffbaf78d994edd62`. The optimized build used that commit plus the [measured source patch](benchmarks/offline-flow-expiry-2026-12-05.patch).
+
+The table gives median whole-command wall time on an Apple M4 running macOS 27.2.1 and Rust 1.93.1. The two release builds alternated order over one warm-up pair and seven measured pairs per workload. All runs used the default full flow analysis and 100,000-flow limit, wrote a final summary JSON and sent stdout to `/dev/null`.
+
+| Workload | Baseline median [range], ms | Optimized median [range], ms | Speedup |
+| --- | ---: | ---: | ---: |
+| 70k spaced flows, four-hour timeout | 11,090.4 [11,053.3–11,120.1] | 32.9 [32.3–35.0] | 336.59× |
+| 70k spaced flows, default 60-second timeout | 715.9 [713.0–719.9] | 29.5 [28.8–29.7] | 24.27× |
+| 100k distinct flows, pipeline top 1,000 | 572.8 [566.6–575.9] | 50.4 [49.5–52.9] | 11.37× |
+| 100k distinct flows, pipeline top 10 | 57.3 [55.9–59.5] | 49.2 [48.2–50.0] | 1.16× |
+| 250k mixed packets, CLI packet summaries | 547.4 [545.6–551.6] | 377.6 [373.6–382.5] | 1.45× |
+| 1M mixed packets, quiet | 253.8 [229.3–257.6] | 250.0 [231.1–282.8] | 1.02× |
+| 1M steady-flow packets, quiet | 103.4 [102.9–104.0] | 104.4 [103.3–104.9] | 0.99× |
+| 1M distinct flows, capacity eviction | 420.4 [413.1–439.5] | 424.7 [415.9–433.0] | 0.99× |
+| 1M distinct flows, bulk expiry | 345.4 [336.2–349.1] | 338.7 [336.5–346.9] | 1.02× |
+
+The pipeline rows use the first 100,000 packets of the standard one-million-packet high-cardinality trace with one worker and stats enabled. The printed mixed row uses the first 250,000 packets of the standard one-million-packet mixed trace. The burst-expiry control uses the same one million high-cardinality frames in ten bursts of 100,000, with burst starts 61 capture-seconds apart. The summaries matched across builds after excluding elapsed time. All pipeline runs reported zero dispatch drops and worker failures. Live capture throughput and loss require separate measurements.
+
+To reproduce the comparison, build the baseline with `cargo build --locked --release` and save its binary. In a clean checkout of the same commit, apply the patch linked above with `git apply /path/to/offline-flow-expiry-2026-12-05.patch`. Run the following commands from the patched checkout, then replay the same PCAP with the saved baseline binary. The generated PCAP SHA-256 is `79240828ec1fef5aeb47d297c8e9507d59df21b3cb173e9337e55224ae47f753`. Set the timeout to `60` to reproduce the default-timeout row.
+
+```sh
+python3 scripts/perf/workloads.py --output-dir tmp/perf/spaced-70k \
+  --workload high-cardinality --counts 70000 --spacing-us 1000000
+cargo build --locked --release
+target/release/netscope --read-pcap tmp/perf/spaced-70k/high-cardinality-70000.pcap \
+  --count 70000 --quiet --flow-timeout-s 14400 \
+  --summary-json tmp/perf/spaced-70k/summary.json > /dev/null
+```
+
 ### 2026-11-27 anomaly detector cleanup
 
 The SYN flood and port scan detectors expire stale entries on each 30-second capture-time sweep. Each event and cooldown map now shrinks after three consecutive sweeps where its pre-expiration entry count is at most a quarter of its post-expiration capacity. A refill resets that map's count when it crosses the threshold.

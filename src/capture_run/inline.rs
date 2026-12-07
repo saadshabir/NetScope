@@ -157,8 +157,8 @@ pub(super) fn run_capture_inline(
     let mut capture_watermark: Option<f64> = None;
 
     let mut stats_last = Instant::now();
-    let mut stats_bytes: u64 = 0;
-    let mut stats_packets: u64 = 0;
+    let mut stats_last_bytes = accounting.input_wire_bytes;
+    let mut stats_last_packets = accounting.frames_read;
     let mut kernel_stats = InlineKernelStats::default();
     let mut live_stats_poll_last = cap.start_live_stats_poll();
 
@@ -166,9 +166,9 @@ pub(super) fn run_capture_inline(
     #[cfg(feature = "dashboard")]
     let mut web_tick_last = Instant::now();
     #[cfg(feature = "dashboard")]
-    let mut web_tick_bytes: u64 = 0;
+    let mut web_last_bytes = accounting.input_wire_bytes;
     #[cfg(feature = "dashboard")]
-    let mut web_tick_packets: u64 = 0;
+    let mut web_last_packets = accounting.frames_read;
     #[cfg(feature = "dashboard")]
     let mut web_frame_seq: u64 = 0;
 
@@ -253,7 +253,6 @@ pub(super) fn run_capture_inline(
                         } else {
                             flow_tracker.observe(timestamp, wire_len, &parsed);
                         }
-                        sync_flow_accounting(accounting, &flow_tracker);
 
                         // Send packet samples to web dashboard.
                         #[cfg(feature = "dashboard")]
@@ -293,14 +292,6 @@ pub(super) fn run_capture_inline(
                         display::print_parse_error(packet_count, timestamp, raw_data.len(), &e);
                         tracing::debug!(error = %e, "parse error on packet #{}", packet_count);
                     }
-                }
-
-                stats_bytes += wire_len;
-                stats_packets += 1;
-                #[cfg(feature = "dashboard")]
-                {
-                    web_tick_bytes += wire_len;
-                    web_tick_packets += 1;
                 }
 
                 let watermark = capture_watermark.unwrap_or(timestamp);
@@ -348,6 +339,8 @@ pub(super) fn run_capture_inline(
                 && now.duration_since(stats_last).as_millis() as u64 >= config.stats.interval_ms
             {
                 let elapsed = now.duration_since(stats_last).as_secs_f64().max(0.001);
+                let stats_bytes = accounting.input_wire_bytes - stats_last_bytes;
+                let stats_packets = accounting.frames_read - stats_last_packets;
                 let mbps = stats_bytes as f64 * 8.0 / elapsed / 1_000_000.0;
                 let pps = stats_packets as f64 / elapsed;
                 let active_flows = flow_tracker.len();
@@ -376,8 +369,8 @@ pub(super) fn run_capture_inline(
                 }
 
                 stats_last = now;
-                stats_bytes = 0;
-                stats_packets = 0;
+                stats_last_bytes = accounting.input_wire_bytes;
+                stats_last_packets = accounting.frames_read;
             }
 
             // Web dashboard tick
@@ -386,6 +379,8 @@ pub(super) fn run_capture_inline(
                 let now = Instant::now();
                 if now.duration_since(web_tick_last).as_millis() as u64 >= config.web.tick_ms {
                     let elapsed = now.duration_since(web_tick_last).as_secs_f64().max(0.001);
+                    let web_tick_bytes = accounting.input_wire_bytes - web_last_bytes;
+                    let web_tick_packets = accounting.frames_read - web_last_packets;
                     let mbps = web_tick_bytes as f64 * 8.0 / elapsed / 1_000_000.0;
                     let pps = web_tick_packets as f64 / elapsed;
                     let active_flows = flow_tracker.len();
@@ -457,8 +452,8 @@ pub(super) fn run_capture_inline(
                     web_frame_seq = web_frame_seq.wrapping_add(1);
 
                     web_tick_last = now;
-                    web_tick_bytes = 0;
-                    web_tick_packets = 0;
+                    web_last_bytes = accounting.input_wire_bytes;
+                    web_last_packets = accounting.frames_read;
                 }
             }
         }

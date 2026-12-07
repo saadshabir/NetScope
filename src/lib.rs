@@ -32,54 +32,12 @@ pub fn maybe_analyze_anomaly(
     packet: &protocol::ParsedPacket<'_>,
 ) -> Result<Vec<analysis::anomaly::Alert>, std::io::Error> {
     detector.advance_time(ts);
-    let (src_ip, dst_ip, skip_flow) = match &packet.network {
-        Some(protocol::NetworkHeader::Ipv4(hdr)) => {
-            let skip = hdr.fragment_offset() != 0;
-            (
-                std::net::IpAddr::V4(hdr.src_addr()),
-                std::net::IpAddr::V4(hdr.dst_addr()),
-                skip,
-            )
-        }
-        Some(protocol::NetworkHeader::Ipv6(hdr)) => (
-            std::net::IpAddr::V6(hdr.src_addr()),
-            std::net::IpAddr::V6(hdr.dst_addr()),
-            hdr.is_non_initial_fragment(),
-        ),
-        Some(protocol::NetworkHeader::Arp(_)) => return Ok(Vec::new()),
-        None => return Ok(Vec::new()),
-    };
-
-    if skip_flow {
+    let Some((proto, src, dst)) = flow::packet_endpoints(packet) else {
         return Ok(Vec::new());
-    }
-
-    let (src_port, dst_port, proto, tcp_syn, tcp_ack) = match &packet.transport {
-        Some(protocol::TransportHeader::Tcp(hdr)) => (
-            hdr.src_port(),
-            hdr.dst_port(),
-            flow::FlowProtocol::Tcp,
-            hdr.syn(),
-            hdr.ack(),
-        ),
-        Some(protocol::TransportHeader::Udp(hdr)) => (
-            hdr.src_port(),
-            hdr.dst_port(),
-            flow::FlowProtocol::Udp,
-            false,
-            false,
-        ),
-        _ => return Ok(Vec::new()),
     };
-
-    let src = flow::Endpoint {
-        ip: src_ip,
-        port: src_port,
+    let (tcp_syn, tcp_ack) = match &packet.transport {
+        Some(protocol::TransportHeader::Tcp(hdr)) => (hdr.syn(), hdr.ack()),
+        _ => (false, false),
     };
-    let dst = flow::Endpoint {
-        ip: dst_ip,
-        port: dst_port,
-    };
-
     detector.observe(ts, proto, src, dst, tcp_syn, tcp_ack)
 }
