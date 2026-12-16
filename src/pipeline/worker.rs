@@ -241,57 +241,52 @@ impl Worker {
 
         let result = protocol::parse_packet_with_linktype(&pkt.data, self.link_type);
         self.run_stats.record_packet_parse(&result);
-        match result {
-            Ok(parsed) => {
-                // Flow tracking
-                if self.emit_expired_flows {
-                    self.flow_tracker.observe_collect(
-                        pkt.ts,
-                        pkt.wire_len,
-                        &parsed,
-                        &mut self.expired_flows_buf,
-                    );
-                    self.flush_expired_flows(agg_tx);
-                } else {
-                    self.flow_tracker.observe(pkt.ts, pkt.wire_len, &parsed);
-                }
+        if let Ok(parsed) = result {
+            // Flow tracking
+            if self.emit_expired_flows {
+                self.flow_tracker.observe_collect(
+                    pkt.ts,
+                    pkt.wire_len,
+                    &parsed,
+                    &mut self.expired_flows_buf,
+                );
+                self.flush_expired_flows(agg_tx);
+            } else {
+                self.flow_tracker.observe(pkt.ts, pkt.wire_len, &parsed);
+            }
 
-                if self.heavy_hitter_top_n > 0
-                    && let Some(key) = crate::flow::flow_compact_key_from_packet(&parsed)
-                {
-                    self.top_flows_hh.observe(&key, pkt.wire_len);
-                }
+            if self.heavy_hitter_top_n > 0
+                && let Some(key) = crate::flow::flow_compact_key_from_packet(&parsed)
+            {
+                self.top_flows_hh.observe(&key, pkt.wire_len);
+            }
 
-                // Packet sampling for web dashboard.
-                // Use the global packet id (assigned by the capture thread) so
-                // that sample_rate controls the global rate across all shards,
-                // not a per-shard rate that would produce N*sample_rate samples.
-                #[cfg(feature = "dashboard")]
-                if self.web_cfg.enabled
-                    && self.web_cfg.sample_rate > 0
-                    && pkt.id.is_multiple_of(self.web_cfg.sample_rate)
-                {
-                    let (sample, stored) = crate::build_packet_data(
-                        pkt.id,
-                        pkt.ts,
-                        &pkt.data,
-                        &parsed,
-                        self.web_cfg.payload_bytes,
-                    );
-                    // A sample and its detail are best-effort and travel together.
-                    match agg_tx.try_send(WorkerEvent::Packet(sample, stored)) {
-                        Ok(()) => {}
-                        Err(crossbeam_channel::TrySendError::Full(_)) => {
-                            tracing::trace!(shard = self.shard_id, "dropping dashboard sample");
-                        }
-                        Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
-                            self.agg_send_failed = true;
-                        }
+            // Packet sampling for web dashboard.
+            // Use the global packet id (assigned by the capture thread) so
+            // that sample_rate controls the global rate across all shards,
+            // not a per-shard rate that would produce N*sample_rate samples.
+            #[cfg(feature = "dashboard")]
+            if self.web_cfg.enabled
+                && self.web_cfg.sample_rate > 0
+                && pkt.id.is_multiple_of(self.web_cfg.sample_rate)
+            {
+                let (sample, stored) = crate::build_packet_data(
+                    pkt.id,
+                    pkt.ts,
+                    &pkt.data,
+                    &parsed,
+                    self.web_cfg.payload_bytes,
+                );
+                // A sample and its detail are best-effort and travel together.
+                match agg_tx.try_send(WorkerEvent::Packet(sample, stored)) {
+                    Ok(()) => {}
+                    Err(crossbeam_channel::TrySendError::Full(_)) => {
+                        tracing::trace!(shard = self.shard_id, "dropping dashboard sample");
+                    }
+                    Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
+                        self.agg_send_failed = true;
                     }
                 }
-            }
-            Err(e) => {
-                tracing::trace!(shard = self.shard_id, error = %e, "parse error");
             }
         }
         // Advance expiry even for malformed frames, using monotonic capture time.

@@ -427,6 +427,8 @@ fn summary_json_marks_truncated_transport_as_partial_and_malformed() {
         "--read-pcap",
         pcap_path.to_str().unwrap(),
         "--quiet",
+        "-vv",
+        "--no-hex-dump",
         "--summary-json",
         summary_path.to_str().unwrap(),
     ]);
@@ -447,6 +449,9 @@ fn summary_json_marks_truncated_transport_as_partial_and_malformed() {
     assert_eq!(summary["unsupported_packets"], 0);
     assert_eq!(summary["malformed_or_unsupported_packets"], 1);
     let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(!stdout.contains("packet #"));
+    assert!(!stdout.contains("[PARSE ERROR]"));
+    assert!(!stdout.lines().any(|line| line.starts_with('#')));
     assert!(stdout.contains("Packets classified:  1"));
     assert!(stdout.contains("Malformed transport: 1"));
 
@@ -466,6 +471,8 @@ fn summary_json_counts_truncated_network_as_a_packet_parse_error() {
         "--read-pcap",
         pcap_path.to_str().unwrap(),
         "--quiet",
+        "-vv",
+        "--no-hex-dump",
         "--summary-json",
         summary_path.to_str().unwrap(),
     ]);
@@ -486,6 +493,9 @@ fn summary_json_counts_truncated_network_as_a_packet_parse_error() {
     assert_eq!(summary["malformed_or_unsupported_packets"], 1);
 
     let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(!stdout.contains("packet #"));
+    assert!(!stdout.contains("[PARSE ERROR]"));
+    assert!(!stdout.lines().any(|line| line.starts_with('#')));
     assert!(stdout.contains("Packets classified:  0"));
     assert!(stdout.contains("Packet parse errors: 1"));
     assert!(!stdout.contains("Success rate:"));

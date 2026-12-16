@@ -34,6 +34,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Quiet mode suppresses packet details, hex dumps and individual parse errors even at high verbosity. Inline `--no-hex-dump` keeps verbose fields without frame bytes. Run summaries reflect actual terminal settings, including summary-only pipeline runs.
+
 - Documentation now states flow-export retention, output overwrite/append behavior, working-directory path resolution, worker-option precedence, summary availability on failures, and the offline pipeline's wall-clock expiry limitation.
 - Malformed TCP/UDP transport headers retain partial link/network decoding and are counted as malformed instead of fully successful packets.
 - Avoid duplicate DNS parsing when building web packet summaries + details.
