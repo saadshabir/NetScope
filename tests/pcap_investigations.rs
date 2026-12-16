@@ -684,3 +684,54 @@ fn failed_json_export_still_writes_requested_csv() {
         std::fs::remove_file(dir.file("flows.csv")).unwrap();
     }
 }
+
+#[test]
+fn terminal_packet_output_matches_effective_settings() {
+    let dir = TempRunDir::new("packet-output");
+    let summary = dir.file("summary.json");
+    for workers in ["0", "2"] {
+        for verbosity in ["", "-v", "-vv"] {
+            for quiet in ["--quiet", "--no-quiet"] {
+                for hex in ["", "--no-hex-dump", "--hex-dump"] {
+                    let flags = ["--workers", workers, verbosity, quiet, hex];
+                    let output = Command::new(env!("CARGO_BIN_EXE_netscope"))
+                        .arg("--read-pcap")
+                        .arg(fixture_path("normal.pcap"))
+                        .args(["--filter", "udp port 53", "--summary-json"])
+                        .arg(&summary)
+                        .args(flags.iter().filter(|arg| !arg.is_empty()))
+                        .output()
+                        .unwrap();
+                    let stdout = String::from_utf8_lossy(&output.stdout);
+                    let stderr = String::from_utf8_lossy(&output.stderr);
+                    assert!(output.status.success(), "{flags:?} {stderr}");
+                    let report: Value =
+                        serde_json::from_slice(&std::fs::read(&summary).unwrap()).unwrap();
+                    let settings = &report["effective_config"]["output"];
+                    let packets = workers == "0" && quiet == "--no-quiet";
+                    let detail = packets && (verbosity == "-vv" || hex == "--hex-dump");
+                    let bytes = detail && hex != "--no-hex-dump";
+                    assert_eq!(settings["quiet"], !packets, "{flags:?}");
+                    assert_eq!(settings["hex_dump"], bytes, "{flags:?}");
+                    assert_eq!(
+                        stdout.lines().filter(|line| line.starts_with('#')).count(),
+                        if packets { 2 } else { 0 },
+                        "{flags:?}"
+                    );
+                    assert_eq!(stdout.contains("www.example.test"), packets, "{flags:?}");
+                    assert_eq!(stdout.contains("  Link:"), detail, "{flags:?}");
+                    assert_eq!(
+                        stdout.matches("Hex Dump (").count(),
+                        if bytes { 2 } else { 0 },
+                        "{flags:?}"
+                    );
+                    assert_eq!(stdout.contains("    0000  "), bytes, "{flags:?}");
+                    assert!(stdout.contains("Capture complete"), "{flags:?}");
+                    if workers == "2" && (quiet == "--no-quiet" || hex == "--hex-dump") {
+                        assert!(stderr.contains("summary-only"), "{flags:?}");
+                    }
+                }
+            }
+        }
+    }
+}

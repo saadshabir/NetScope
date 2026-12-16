@@ -208,7 +208,9 @@ pub(super) fn run_capture_inline(
                 accounting.record_packet_parse(&result);
                 match result {
                     Ok(parsed) => {
-                        if let Some(err) = parsed.transport_parse_error.as_ref() {
+                        if !config.output.quiet
+                            && let Some(err) = parsed.transport_parse_error.as_ref()
+                        {
                             tracing::debug!(error = %err, "malformed transport header on packet #{}", packet_count);
                         }
                         if config.analysis.anomalies.enabled {
@@ -276,12 +278,12 @@ pub(super) fn run_capture_inline(
                             }
                         }
 
-                        if config.output.hex_dump || config.verbose_level >= 2 {
-                            display::print_packet_detail(
+                        if config.packet_detail {
+                            display::print_packet_fields(
                                 packet_count,
                                 timestamp,
-                                raw_data,
                                 &parsed,
+                                config.output.hex_dump.then_some(raw_data),
                             );
                         } else if !config.output.quiet {
                             display::print_packet_summary(packet_count, timestamp, &parsed);
@@ -289,8 +291,10 @@ pub(super) fn run_capture_inline(
                     }
                     Err(e) => {
                         anomaly_detector.advance_time(timestamp);
-                        display::print_parse_error(packet_count, timestamp, raw_data.len(), &e);
-                        tracing::debug!(error = %e, "parse error on packet #{}", packet_count);
+                        if !config.output.quiet {
+                            display::print_parse_error(packet_count, timestamp, raw_data.len(), &e);
+                            tracing::debug!(error = %e, "parse error on packet #{}", packet_count);
+                        }
                     }
                 }
 

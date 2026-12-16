@@ -13,7 +13,7 @@ pub(crate) struct RuntimeConfig {
     pub(crate) analysis: config::AnalysisConfig,
     pub(crate) web: config::WebConfig,
     pub(crate) pipeline: config::PipelineConfig,
-    pub(crate) verbose_level: u8,
+    pub(crate) packet_detail: bool,
 }
 
 impl RuntimeConfig {
@@ -270,7 +270,6 @@ pub(crate) fn load_config(args: &cli::Cli) -> Result<RuntimeConfig, config::Conf
         args.promiscuous,
         args.no_promiscuous,
     );
-    override_bool(&mut output.hex_dump, args.hex_dump, args.no_hex_dump);
     override_bool(&mut output.quiet, args.quiet, args.no_quiet);
     override_bool(&mut stats.enabled, args.stats, args.no_stats);
     override_bool(
@@ -306,6 +305,20 @@ pub(crate) fn load_config(args: &cli::Cli) -> Result<RuntimeConfig, config::Conf
         pipeline.enabled = true;
     }
 
+    // Resolve terminal output after both file settings and CLI overrides.
+    let detail_requested =
+        args.verbose >= 2 || args.hex_dump || (output.hex_dump && !args.no_hex_dump);
+    if pipeline.enabled {
+        if args.no_quiet || args.hex_dump || (!output.quiet && detail_requested) {
+            eprintln!(
+                "Pipeline mode is summary-only. Omit --pipeline and --workers and disable pipeline.enabled in config for per-packet output."
+            );
+        }
+        output.quiet = true;
+    }
+    let packet_detail = !output.quiet && detail_requested;
+    output.hex_dump = packet_detail && !args.no_hex_dump;
+
     Ok(RuntimeConfig {
         config_path: args.config.clone(),
         capture,
@@ -316,7 +329,7 @@ pub(crate) fn load_config(args: &cli::Cli) -> Result<RuntimeConfig, config::Conf
         analysis,
         web,
         pipeline,
-        verbose_level: args.verbose,
+        packet_detail,
     })
 }
 

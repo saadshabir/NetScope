@@ -107,6 +107,16 @@ pub fn print_packet_summary(index: u64, timestamp: f64, packet: &ParsedPacket<'_
 
 /// Print a detailed view of a parsed packet, including hex dump.
 pub fn print_packet_detail(index: u64, timestamp: f64, raw_data: &[u8], packet: &ParsedPacket<'_>) {
+    print_packet_fields(index, timestamp, packet, Some(raw_data));
+}
+
+/// Print decoded fields and optionally include the raw frame.
+pub fn print_packet_fields(
+    index: u64,
+    timestamp: f64,
+    packet: &ParsedPacket<'_>,
+    raw_data: Option<&[u8]>,
+) {
     let (dns_msg, tls_info) = packet_format::parse_dns_and_tls(packet);
 
     println!("{}", "=".repeat(80));
@@ -383,9 +393,10 @@ pub fn print_packet_detail(index: u64, timestamp: f64, raw_data: &[u8], packet: 
         }
     }
 
-    // Hex dump of the raw packet
-    println!("  Hex Dump ({} bytes):", raw_data.len());
-    print_hex_dump(raw_data);
+    if let Some(data) = raw_data {
+        println!("  Hex Dump ({} bytes):", data.len());
+        print_hex_dump(data);
+    }
     println!();
 }
 

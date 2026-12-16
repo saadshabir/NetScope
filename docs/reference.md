@@ -55,7 +55,11 @@ Alert JSONL schema version 1 includes `ts`, `kind`, optional source/target addre
 
 Summary JSON schema version 1 includes application version, run status and error, source and mode, effective configuration, elapsed wall seconds, input frame and wire-byte totals, parser-layer counts, flow lifecycle events, alert count, pipeline reconciliation, separate drop counters, and output errors. Inline runs set pipeline-only counts to `null`. Offline input and unavailable live counters use `null`, never zero. A partial decode may count as a parsed packet and also as malformed or unsupported. Sink, worker, or capture failures make the run unsuccessful and are reflected in `output_errors` or `run_error`.
 
-`--quiet` suppresses per-packet output; startup messages, periodic stats when enabled, and the terminal run summary remain. Read `--summary-json` for machine-readable accounting. Check both the process exit code and `status`: graceful Ctrl-C can exit with code 0 and `status = "interrupted"`. Configuration, input-open, PCAP-output-open, or dashboard-start failures can occur before a summary exists; failure to write the summary itself is reported on stderr.
+`--quiet` suppresses terminal packet lines, hex dumps and individual parse errors at every verbosity level. Startup messages, alerts, periodic stats and aggregate error counts remain visible. This setting leaves dashboard samples and file exports unchanged.
+
+In inline mode, `-vv` and `--hex-dump` show decoded fields and frame bytes unless quiet. Use `-vv --no-hex-dump` for decoded fields alone. Pipeline mode always omits individual packets from the terminal. The summary reports the resulting `effective_config.output.quiet` and `hex_dump` values.
+
+Read `--summary-json` for machine-readable accounting. Check both the process exit code and `status`: graceful Ctrl-C can exit with code 0 and `status = "interrupted"`. Configuration, input-open, PCAP-output-open, or dashboard-start failures can occur before a summary exists; failure to write the summary itself is reported on stderr.
 
 ### Run-summary fields
 

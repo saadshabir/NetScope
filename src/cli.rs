@@ -45,23 +45,23 @@ pub struct Cli {
     #[arg(short = 't', long)]
     pub timeout_ms: Option<i32>,
 
-    /// Show hex dump of packet payload
+    /// Show packet details and frame bytes in inline mode unless quiet
     #[arg(long, action = clap::ArgAction::SetTrue, conflicts_with = "no_hex_dump")]
     pub hex_dump: bool,
 
-    /// Disable hex dump output
+    /// Suppress frame bytes even with -vv
     #[arg(long = "no-hex-dump", action = clap::ArgAction::SetTrue, conflicts_with = "hex_dump")]
     pub no_hex_dump: bool,
 
-    /// Suppress per-packet output (useful for stats-only runs)
+    /// Suppress packet lines, hex dumps and packet errors, including with -vv
     #[arg(long, action = clap::ArgAction::SetTrue, conflicts_with = "no_quiet")]
     pub quiet: bool,
 
-    /// Enable per-packet output
+    /// Enable per-packet output in inline mode
     #[arg(long = "no-quiet", action = clap::ArgAction::SetTrue, conflicts_with = "quiet")]
     pub no_quiet: bool,
 
-    /// Verbosity level (-v, -vv, -vvv)
+    /// Increase logging. In inline mode -vv adds packet details and hex unless suppressed
     #[arg(short, long, action = clap::ArgAction::Count)]
     pub verbose: u8,
 
@@ -185,7 +185,7 @@ pub struct Cli {
     #[arg(long)]
     pub web_auth_pass_file: Option<std::path::PathBuf>,
 
-    /// Enable the sharded pipeline for multi-core packet processing
+    /// Enable the sharded pipeline (summary-only terminal output)
     #[arg(long)]
     pub pipeline: bool,
 
