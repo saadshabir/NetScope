@@ -242,6 +242,10 @@ impl Worker {
         let result = protocol::parse_packet_with_linktype(&pkt.data, self.link_type);
         self.run_stats.record_packet_parse(&result);
         if let Ok(parsed) = result {
+            // In-order packets already advance DNS time in observe_inner.
+            if pkt.dns_watermark > pkt.ts {
+                self.flow_tracker.advance_dns_time(pkt.dns_watermark);
+            }
             // Flow tracking
             if self.emit_expired_flows {
                 self.flow_tracker.observe_collect(
@@ -417,6 +421,94 @@ mod tests {
     use super::*;
 
     #[test]
+    fn dns_expiry_follows_reader_order_across_shards() {
+        let mut capture = pcap::Capture::from_file("examples/pcaps/normal.pcap").unwrap();
+        let frames: Vec<_> = (0..8)
+            .map(|_| capture.next_packet().unwrap().data.to_vec())
+            .collect();
+        let (tcp, query, reply) = (&frames[0], &frames[6], &frames[7]);
+        for tcp_shard in [0, 1] {
+            for (middle, latency) in [
+                (4.9, Some(250.0)),
+                (5.0, Some(250.0)),
+                (5.001, None),
+                (5.1, None),
+            ] {
+                let pool = crate::pipeline::PacketBufPool::new(8, 128);
+                let queues = [
+                    crossbeam_channel::unbounded(),
+                    crossbeam_channel::unbounded(),
+                ];
+                // Queue everything first. The final checkpoint must not age an earlier reply.
+                let mut watermark = 0.0_f64;
+                for (id, (shard, ts, data)) in [
+                    (0, 100.0, query),
+                    (tcp_shard, 104.9, tcp),
+                    (tcp_shard, 100.0 + middle, tcp),
+                    (0, 100.25, reply),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    watermark = watermark.max(ts);
+                    queues[shard]
+                        .0
+                        .send(WorkerInput::Packet(OwnedPacket {
+                            id: id as u64 + 1,
+                            ts,
+                            dns_watermark: watermark,
+                            wire_len: data.len() as u64,
+                            data: data.clone(),
+                        }))
+                        .unwrap();
+                    if id < 2 {
+                        for (tx, _) in &queues {
+                            tx.send(WorkerInput::AdvanceTime(ts)).unwrap();
+                        }
+                    }
+                }
+                let (events, received) = crossbeam_channel::unbounded();
+                for (shard, (tx, rx)) in queues.into_iter().enumerate() {
+                    tx.send(WorkerInput::AdvanceTime(110.0)).unwrap();
+                    drop(tx);
+                    Worker::new(
+                        shard,
+                        protocol::LinkType::Ethernet,
+                        WorkerConfigBundle {
+                            offline: true,
+                            flow_cfg: FlowConfig {
+                                timeout_secs: 60.0,
+                                max_flows: 10,
+                            },
+                            analysis_cfg: AnalysisConfig::default(),
+                            web_cfg: WebConfig::default(),
+                            heavy_hitter_top_n: 0,
+                            collect_final_flows: true,
+                            emit_expired_flows: tcp_shard == 1,
+                        },
+                        pool.returner(),
+                    )
+                    .run(rx, events.clone());
+                }
+                let dns = received
+                    .try_iter()
+                    .find_map(|event| match event {
+                        WorkerEvent::Shutdown(end) => {
+                            end.flows.into_iter().find_map(|flow| flow.dns)
+                        }
+                        _ => None,
+                    })
+                    .unwrap();
+                assert_eq!(
+                    dns.response_latency_avg_ms, latency,
+                    "TCP shard {tcp_shard}, time {middle}"
+                );
+                assert_eq!(dns.unanswered_queries, u64::from(latency.is_none()));
+            }
+        }
+    }
+
+    #[test]
     fn live_reporting_tick_preserves_a_backlogged_flow() {
         let pool = crate::pipeline::PacketBufPool::new(1, 64);
         let mut worker = Worker::new(
@@ -444,6 +536,7 @@ mod tests {
             tx.send(WorkerInput::Packet(OwnedPacket {
                 id,
                 ts,
+                dns_watermark: ts,
                 wire_len: length as u64,
                 data: trace[40..40 + length].to_vec(),
             }))
@@ -490,6 +583,7 @@ mod tests {
                 .send(WorkerInput::Packet(OwnedPacket {
                     id: 1,
                     ts: 1.0,
+                    dns_watermark: 1.0,
                     wire_len: length as u64,
                     data: trace[40..40 + length].to_vec(),
                 }))
@@ -540,6 +634,7 @@ mod tests {
             let mut packet = OwnedPacket {
                 id: 1,
                 ts: 100.0,
+                dns_watermark: 100.0,
                 wire_len: length as u64,
                 data: trace[40..40 + length].to_vec(),
             };

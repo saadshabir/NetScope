@@ -129,6 +129,9 @@ pub struct OwnedPacket {
     pub id: u64,
     /// pcap timestamp as seconds since epoch.
     pub ts: f64,
+    /// Maximum offline timestamp through this frame, or the packet timestamp live.
+    /// Snapshot at enqueue time so a busy reader cannot age earlier DNS queries.
+    pub dns_watermark: f64,
     /// Wire length (from pcap header).
     pub wire_len: u64,
     /// Owned copy of packet bytes.
@@ -497,6 +500,7 @@ mod tests {
             .send(WorkerInput::Packet(OwnedPacket {
                 id: 1,
                 ts: 1.0,
+                dns_watermark: 1.0,
                 wire_len: 0,
                 data: Vec::new(),
             }))

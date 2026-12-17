@@ -735,3 +735,59 @@ fn terminal_packet_output_matches_effective_settings() {
         }
     }
 }
+
+#[test]
+fn malformed_frames_advance_dns_time_between_checkpoints() {
+    let dir = TempRunDir::new("dns-watermark");
+    let mut fixture = pcap::Capture::from_file(fixture_path("normal.pcap")).unwrap();
+    let mut capture = fixture.savefile(dir.file("input.pcap")).unwrap();
+    for _ in 0..6 {
+        fixture.next_packet().unwrap();
+    }
+    let mut write = |sec, usec, packet: &pcap::Packet<'_>, data: &[u8]| {
+        let mut header = *packet.header;
+        header.ts.tv_sec = sec;
+        header.ts.tv_usec = usec;
+        header.caplen = data.len() as u32;
+        capture.write(&pcap::Packet::new(&header, data));
+    };
+    let query = fixture.next_packet().unwrap();
+    write(100, 0, &query, query.data);
+    // The first truncated frame triggers a checkpoint. The next crosses the
+    // query deadline only 200 ms later, before another checkpoint is due.
+    write(104, 900_000, &query, &query.data[..1]);
+    write(105, 100_000, &query, &query.data[..1]);
+    let reply = fixture.next_packet().unwrap();
+    write(100, 250_000, &reply, reply.data);
+    drop(capture);
+
+    for args in [&[][..], &["--pipeline", "--workers", "2"]] {
+        let output = Command::new(env!("CARGO_BIN_EXE_netscope"))
+            .current_dir(&dir.0)
+            .args([
+                "--read-pcap",
+                "input.pcap",
+                "--quiet",
+                "--export-json",
+                "flows.json",
+                "--summary-json",
+                "summary.json",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let read_json = |name| -> Value {
+            serde_json::from_slice(&std::fs::read(dir.file(name)).unwrap()).unwrap()
+        };
+        assert_eq!(read_json("summary.json")["packet_parse_errors"], 2);
+        let flows = read_json("flows.json");
+        assert_eq!(flows[0]["duration_secs"], 0.25);
+        assert_eq!(flows[0]["dns"]["unanswered_queries"], 1);
+        assert_eq!(flows[0]["dns"]["matched_responses"], 0);
+    }
+}
