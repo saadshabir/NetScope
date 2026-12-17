@@ -16,6 +16,7 @@ use std::time::Instant;
 
 struct PipelinePacketDispatcher<'a> {
     capture_mode: CaptureMode,
+    watermark: Option<f64>,
     link_type: protocol::LinkType,
     senders: &'a [crossbeam_channel::Sender<pipeline::WorkerInput>],
     buffer_pool: &'a pipeline::PacketBufPool,
@@ -24,10 +25,12 @@ struct PipelinePacketDispatcher<'a> {
 
 impl PipelinePacketDispatcher<'_> {
     fn dispatch(
-        &self,
+        &mut self,
         packet: &pcap::Packet<'_>,
         accounting: &mut RunAccounting,
     ) -> Result<(), Box<dyn std::error::Error>> {
+        let ts = packet_timestamp(packet);
+        let dns_watermark = self.watermark.map_or(ts, |prev| prev.max(ts));
         let packet_count = accounting.frames_read;
         let wire_len = packet.header.len as u64;
         let shard = pipeline::router::shard_for_packet_with_linktype(
@@ -39,7 +42,8 @@ impl PipelinePacketDispatcher<'_> {
         buf.extend_from_slice(packet.data);
         let input = pipeline::WorkerInput::Packet(pipeline::OwnedPacket {
             id: packet_count,
-            ts: packet_timestamp(packet),
+            ts,
+            dns_watermark,
             wire_len,
             data: buf,
         });
@@ -57,6 +61,7 @@ impl PipelinePacketDispatcher<'_> {
                     )
                     .into());
                 }
+                self.watermark = Some(dns_watermark);
                 accounting.dispatched_frames =
                     Some(accounting.dispatched_frames.unwrap_or(0).saturating_add(1));
             }
@@ -154,7 +159,8 @@ pub(super) fn run_capture_pipeline(
     accounting.worker_processed_frames = Some(0);
     accounting.worker_failures = Some(0);
     let capture_mode = cap.mode();
-    let dispatcher = PipelinePacketDispatcher {
+    let mut dispatcher = PipelinePacketDispatcher {
+        watermark: None,
         capture_mode,
         link_type,
         senders: &pipe.senders,
@@ -168,7 +174,6 @@ pub(super) fn run_capture_pipeline(
     let mut stats_last = Instant::now();
     let mut live_stats_poll_last = cap.start_live_stats_poll();
 
-    let mut watermark: Option<f64> = None;
     let mut last_checkpoint = 0.0;
     let mut boundary_packet = None;
     let capture_result = (|| -> Result<(), Box<dyn std::error::Error>> {
@@ -186,14 +191,11 @@ pub(super) fn run_capture_pipeline(
             )? {
                 CaptureRead::Packet(packet) => {
                     dispatcher.dispatch(&packet, accounting)?;
-                    if capture_mode == CaptureMode::Offline {
-                        let timestamp = packet_timestamp(&packet);
-                        let now = watermark.map_or(timestamp, |ts| ts.max(timestamp));
-                        watermark = Some(now);
-                        if now - last_checkpoint >= 1.0 {
-                            advance_workers(&pipe.senders, now)?;
-                            last_checkpoint = now;
-                        }
+                    if let Some(now) = dispatcher.watermark
+                        && now - last_checkpoint >= 1.0
+                    {
+                        advance_workers(&pipe.senders, now)?;
+                        last_checkpoint = now;
                     }
                 }
                 CaptureRead::Idle => {}
@@ -256,7 +258,7 @@ pub(super) fn run_capture_pipeline(
             .push(format!("pcap flush error: {err}"));
     }
 
-    if let Some(now) = watermark
+    if let Some(now) = dispatcher.watermark
         && let Err(err) = advance_workers(&pipe.senders, now)
     {
         run_errors.push(err.to_string());
@@ -468,6 +470,7 @@ mod tests {
                 .send(pipeline::WorkerInput::Packet(pipeline::OwnedPacket {
                     id: 0,
                     ts: 0.0,
+                    dns_watermark: 0.0,
                     wire_len: queued_packet.len() as u64,
                     data: queued_packet.clone(),
                 }))
@@ -475,7 +478,8 @@ mod tests {
             let senders = [sender];
             let buffer_pool = pipeline::PacketBufPool::new(1, 64);
             let stats = pipeline::PipelineStats::new();
-            let dispatcher = PipelinePacketDispatcher {
+            let mut dispatcher = PipelinePacketDispatcher {
+                watermark: None,
                 capture_mode: CaptureMode::Live,
                 link_type: protocol::LinkType::Ethernet,
                 senders: &senders,

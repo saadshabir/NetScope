@@ -223,6 +223,11 @@ impl FlowTracker {
         }
     }
 
+    /// Age pending DNS queries without changing flow timestamps or firing a flow checkpoint.
+    pub fn advance_dns_time(&mut self, watermark: f64) {
+        self.application.advance(watermark);
+    }
+
     #[inline]
     pub fn observe(&mut self, ts: f64, wire_len: u64, packet: &ParsedPacket<'_>) {
         self.observe_inner(ts, wire_len, packet, None);

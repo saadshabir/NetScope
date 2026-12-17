@@ -154,6 +154,7 @@ pub(super) fn run_capture_inline(
         analysis::anomaly::AnomalyDetector::new(config.analysis.anomalies.clone());
     let mut expired_flow_events: Vec<flow::ExpiredFlowEvent> = Vec::new();
     let mut last_expire_check_ts: f64 = 0.0;
+    let offline = cap.mode() == crate::capture_source::CaptureMode::Offline;
     let mut capture_watermark: Option<f64> = None;
 
     let mut stats_last = Instant::now();
@@ -290,6 +291,9 @@ pub(super) fn run_capture_inline(
                         }
                     }
                     Err(e) => {
+                        if offline {
+                            flow_tracker.advance_dns_time(timestamp);
+                        }
                         anomaly_detector.advance_time(timestamp);
                         if !config.output.quiet {
                             display::print_parse_error(packet_count, timestamp, raw_data.len(), &e);
@@ -467,9 +471,7 @@ pub(super) fn run_capture_inline(
     let export_flows =
         super::should_export_flows(&config.output, savefile.as_deref(), capture_result.is_ok());
     let mut final_error = capture_result.err().map(|err| err.to_string());
-    if cap.mode() == crate::capture_source::CaptureMode::Offline
-        && let Some(now) = capture_watermark
-    {
+    if offline && let Some(now) = capture_watermark {
         flow_tracker.expire_at(now, emit_expired_flows.then_some(&mut expired_flow_events));
     }
     if let Err(err) =
