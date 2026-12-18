@@ -566,6 +566,83 @@ fn non_transport_frames_advance_the_anomaly_window() {
 }
 
 #[test]
+fn capacity_reclaims_idle_flows_before_evicting_active_ones() {
+    let dir = TempRunDir::new("flow-capacity");
+    let mut fixture = pcap::Capture::from_file(fixture_path("port-scan.pcap")).unwrap();
+    let mut capture = fixture.savefile(dir.file("input.pcap")).unwrap();
+    let packets: Vec<_> = (0..3)
+        .map(|_| {
+            let p = fixture.next_packet().unwrap();
+            (*p.header, p.data.to_vec())
+        })
+        .collect();
+    // Refresh port 21 at the front of the clock. Only port 22 is idle when 23 arrives.
+    for (index, micros) in [(0, 0), (1, 500_000), (0, 800_000), (2, 1_600_000)] {
+        let (header, data) = &packets[index];
+        let mut header = *header;
+        header.ts.tv_sec += micros / 1_000_000;
+        header.ts.tv_usec = (micros % 1_000_000) as _;
+        capture.write(&pcap::Packet::new(&header, data));
+    }
+    drop(capture);
+
+    for config in [
+        "",
+        "[analysis]\nrtt=false\nretrans=false\nout_of_order=false\n[pipeline]\nchannel_capacity=1\n",
+    ] {
+        std::fs::write(dir.file("config.toml"), config).unwrap();
+        for args in [&[][..], &["--pipeline", "--workers", "1"]] {
+            for limit in ["2", "3", "0"] {
+                let output = Command::new(env!("CARGO_BIN_EXE_netscope"))
+                    .current_dir(&dir.0)
+                    .args([
+                        "--read-pcap",
+                        "input.pcap",
+                        "--quiet",
+                        "--config",
+                        "config.toml",
+                        "--flow-timeout-s",
+                        "1",
+                        "--max-flows",
+                        limit,
+                        "--export-json",
+                        "flows.json",
+                        "--summary-json",
+                        "summary.json",
+                        "--expired-flows-jsonl",
+                        "expired.jsonl",
+                    ])
+                    .args(args)
+                    .output()
+                    .unwrap();
+                assert!(
+                    output.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                let read = |name| std::fs::read(dir.file(name)).unwrap();
+                let summary: Value = serde_json::from_slice(&read("summary.json")).unwrap();
+                assert_eq!(summary["flows_created"], 3);
+                assert_eq!(summary["flows_expired"], 1);
+                assert_eq!(summary["flows_evicted"], 0);
+                let mut flows: Vec<Value> = serde_json::from_slice(&read("flows.json")).unwrap();
+                flows.sort_by_key(|f| f["endpoint_b"]["port"].as_u64());
+                assert_eq!(flows.len(), 2);
+                assert_eq!(flows[0]["endpoint_b"]["port"], 21);
+                assert_eq!(flows[0]["packets_total"], 2);
+                assert_eq!(flows[1]["endpoint_b"]["port"], 23);
+                assert_eq!(flows[1]["packets_total"], 1);
+                // A single JSON value also rules out extra removal records.
+                let removed: Value = serde_json::from_slice(&read("expired.jsonl")).unwrap();
+                assert_eq!(removed["endpoint_b"]["port"], 22);
+                assert_eq!(removed["reason"], "timeout");
+                std::fs::remove_file(dir.file("expired.jsonl")).unwrap();
+            }
+        }
+    }
+}
+
+#[test]
 fn capture_time_checkpoints_expire_idle_shards_in_input_order() {
     let dir = TempRunDir::new("ordered-flow-expiry");
     let input = dir.file("input.pcap");

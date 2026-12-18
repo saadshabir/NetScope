@@ -432,7 +432,8 @@ mod tests {
                         tracker.maybe_expire_collect(3.0, &mut expired);
                     }
                     ExpiredFlowReason::Eviction => {
-                        tracker.observe_collect(3.0, tcp_frame.len() as u64, &tcp, &mut expired);
+                        // At the exact timeout the query is still active, so capacity evicts it.
+                        tracker.observe_collect(2.0, tcp_frame.len() as u64, &tcp, &mut expired);
                     }
                 }
                 assert_eq!(expired.len(), 1);

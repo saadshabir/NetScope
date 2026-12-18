@@ -132,6 +132,130 @@ mod tests {
     }
 
     #[test]
+    fn capacity_respects_disabled_and_strict_timeouts_between_sweeps() {
+        for deep in [false, true] {
+            for (timeout, arrival, reason) in [
+                (0.0, 12.0, ExpiredFlowReason::Eviction),
+                (1.0, 11.0, ExpiredFlowReason::Eviction),
+                (1.0, 11.001, ExpiredFlowReason::Timeout),
+            ] {
+                let mut tracker = FlowTracker::new(timeout, 2, deep, deep, deep);
+                let mut events = Vec::new();
+                for (ts, port) in [(10.0, 21), (10.25, 22), (arrival, 23)] {
+                    let frame = clock_test_frame(true, port, false);
+                    let packet = parse_packet_with_linktype(&frame, LinkType::Ethernet).unwrap();
+                    tracker.observe_collect(ts, 74, &packet, &mut events);
+                }
+                assert_eq!(tracker.len(), 2);
+                assert_eq!(events.len(), 1);
+                assert_eq!(events[0].flow.endpoint_a.port, 21);
+                assert_eq!(events[0].reason, reason);
+            }
+        }
+    }
+
+    #[test]
+    fn ordered_capacity_evictions_do_not_rescan_the_table() {
+        const LIMIT: u16 = 512;
+        for deep in [false, true] {
+            let mut tracker = FlowTracker::new(1.0, usize::from(LIMIT), deep, deep, deep);
+            let mut events = Vec::new();
+            for i in 0..4 * LIMIT {
+                let frame = clock_test_frame(false, i + 1, false);
+                let packet = parse_packet_with_linktype(&frame, LinkType::Ethernet).unwrap();
+                // The oldest retained flow is exactly one second old at each eviction.
+                let ts = 10.0 + f64::from(i) / f64::from(LIMIT);
+                tracker.observe_collect(ts, 54, &packet, &mut events);
+                tracker.maybe_expire_collect(ts, &mut events);
+                assert!(tracker.len() <= usize::from(LIMIT));
+            }
+            assert_eq!(events.len(), usize::from(3 * LIMIT));
+            for (i, event) in events.iter().enumerate() {
+                assert_eq!(event.reason, ExpiredFlowReason::Eviction);
+                assert_eq!(usize::from(event.flow.endpoint_a.port), i + 1);
+            }
+            assert_eq!(tracker.full_scans, 0);
+        }
+    }
+
+    #[test]
+    fn staggered_timeouts_behind_a_refreshed_head_do_not_rescan_the_table() {
+        const LIMIT: u16 = 512;
+        for deep in [false, true] {
+            let mut tracker = FlowTracker::new(1.0, usize::from(LIMIT), deep, deep, deep);
+            let mut events = Vec::new();
+            let mut observe = |port, ts| {
+                let frame = clock_test_frame(true, port, false);
+                let packet = parse_packet_with_linktype(&frame, LinkType::Ethernet).unwrap();
+                tracker.observe_collect(ts, 74, &packet, &mut events);
+                tracker.maybe_expire_collect(ts, &mut events);
+                assert!(tracker.len() <= usize::from(LIMIT));
+            };
+            let step = 0.5 / f64::from(LIMIT);
+            for i in 0..LIMIT {
+                observe(i + 1, 10.0 + f64::from(i) * step);
+            }
+            observe(1, 10.75);
+            for i in 1..LIMIT {
+                observe(LIMIT + i, 11.0 + f64::from(i) * step + step / 2.0);
+            }
+            assert_eq!(events.len(), usize::from(LIMIT - 1));
+            for (i, event) in events.iter().enumerate() {
+                assert_eq!(event.reason, ExpiredFlowReason::Timeout);
+                assert_eq!(usize::from(event.flow.endpoint_a.port), i + 2);
+            }
+            assert_eq!(tracker.len(), usize::from(LIMIT));
+            assert!(
+                tracker
+                    .snapshot()
+                    .iter()
+                    .any(|f| f.endpoint_a.port == 1 && f.packets_total == 2)
+            );
+            // One table sweep, one clock compaction and one index build.
+            assert!(tracker.full_scans <= 3, "{} full scans", tracker.full_scans);
+        }
+    }
+
+    #[test]
+    fn indexed_timeouts_recheck_refreshed_and_reused_slots_before_removal() {
+        for deep in [false, true] {
+            let mut tracker = FlowTracker::new(1.0, 6, deep, deep, deep);
+            let mut events = Vec::new();
+            for (port, ts) in [
+                (1, 10.0),
+                (2, 10.125),
+                (3, 10.25),
+                (4, 10.375),
+                (5, 10.5),
+                (6, 10.625),
+                (1, 10.875), // Leave the clock unordered when port 2 expires.
+                (7, 11.2),
+                (3, 11.3),   // Replace a timed-out tuple in its old slot.
+                (4, 11.35),  // Refresh before its original deadline.
+                (8, 11.6),   // Only port 5 is due.
+                (9, 11.625), // Rotate past the empty slots and evict the head.
+            ] {
+                let frame = clock_test_frame(port % 2 == 0, port, false);
+                let packet = parse_packet_with_linktype(&frame, LinkType::Ethernet).unwrap();
+                tracker.observe_collect(ts, frame.len() as u64, &packet, &mut events);
+                assert!(tracker.len() <= 6);
+            }
+            use ExpiredFlowReason::{Eviction, Timeout};
+            assert_eq!(
+                events
+                    .iter()
+                    .map(|e| (e.flow.endpoint_a.port, e.reason))
+                    .collect::<Vec<_>>(),
+                [(2, Timeout), (3, Timeout), (5, Timeout), (1, Eviction)]
+            );
+            assert_eq!(tracker.expire_at(11.75, Some(&mut events)), 1);
+            assert_eq!(events[4].flow.endpoint_a.port, 6);
+            assert_eq!(tracker.expire_at(13.0, None), 5);
+            assert!(tracker.is_empty());
+        }
+    }
+
+    #[test]
     fn reused_tuple_expires_between_periodic_sweeps() {
         for deep in [false, true] {
             let mut tracker = FlowTracker::new(1.0, 1, deep, deep, deep);
