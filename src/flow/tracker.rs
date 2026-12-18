@@ -75,6 +75,37 @@ enum ParsedFlowIps {
     V6(std::net::Ipv6Addr, std::net::Ipv6Addr),
 }
 
+// Clock positions stay stable across pops by counting from the original front.
+// A refresh can only increase last_seen, so it needs no heap update until due.
+#[derive(Debug)]
+struct ExpirySlot {
+    last_seen: f64,
+    position: usize,
+}
+
+impl PartialEq for ExpirySlot {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+impl Eq for ExpirySlot {}
+impl PartialOrd for ExpirySlot {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for ExpirySlot {
+    fn cmp(&self, other: &Self) -> Ordering {
+        other.last_seen.total_cmp(&self.last_seen)
+    }
+}
+
+#[derive(Debug)]
+struct ExpiryIndex {
+    slots: BinaryHeap<ExpirySlot>,
+    front: usize,
+}
+
 #[derive(Debug)]
 pub struct FlowTracker {
     store: FlowStore,
@@ -87,10 +118,14 @@ pub struct FlowTracker {
     // existing flow forward; new flows can lower this bound. A sweep refreshes
     // it, allowing subsequent active-only expiry checks to avoid a table scan.
     oldest_last_seen: f64,
-    eviction_clock: VecDeque<CompactFlowKey>,
+    // Indexed timeouts leave holes so removing a middle slot never shifts the queue.
+    eviction_clock: VecDeque<Option<CompactFlowKey>>,
+    expiry_index: Option<ExpiryIndex>,
     // After a sweep finds the clock in last-seen order, the head gives the
     // next expiry. The tail timestamp lets new arrivals preserve that proof.
     ordered_tail_ts: Option<f64>,
+    #[cfg(test)]
+    pub(super) full_scans: usize,
     track_rtt: bool,
     track_retrans: bool,
     track_out_of_order: bool,
@@ -138,7 +173,10 @@ impl FlowTracker {
             web_interval: 0,
             oldest_last_seen: f64::INFINITY,
             eviction_clock: VecDeque::new(),
-            ordered_tail_ts: None,
+            expiry_index: None,
+            ordered_tail_ts: Some(f64::NEG_INFINITY),
+            #[cfg(test)]
+            full_scans: 0,
             track_rtt,
             track_retrans,
             track_out_of_order,
@@ -305,8 +343,8 @@ impl FlowTracker {
                 (CompactFlowKey::V6(key), direction)
             }
         };
-        let reused = self.timeout_secs > 0.0
-            && ts - self.oldest_last_seen > self.timeout_secs
+        let may_expire = self.timeout_secs > 0.0 && ts - self.oldest_last_seen > self.timeout_secs;
+        let reused = may_expire
             && self
                 .last_seen(compact_key)
                 .is_some_and(|last| ts - last > self.timeout_secs);
@@ -323,6 +361,16 @@ impl FlowTracker {
             && self.len() >= self.max_flows
             && self.last_seen(compact_key).is_none()
         {
+            // Reclaim idle slots without postponing the next scheduled checkpoint.
+            if may_expire {
+                self.sweep_flows(ts, out.as_deref_mut());
+                if self.expiry_index.is_none()
+                    && self.ordered_tail_ts.is_none()
+                    && self.len() > self.max_flows / 2
+                {
+                    self.index_clock();
+                }
+            }
             while self.len() >= self.max_flows {
                 self.evict_one(ts, out.as_deref_mut());
             }
@@ -387,7 +435,7 @@ impl FlowTracker {
             };
             // A replacement inherits the old tuple's slot in the eviction clock.
             if self.max_flows > 0 && !reused {
-                self.eviction_clock.push_back(compact_key);
+                self.push_clock(compact_key, ts);
             }
         }
         if let Some(tail) = self.ordered_tail_ts {
@@ -395,7 +443,7 @@ impl FlowTracker {
             // arrival may invalidate the order. A later sweep can recover it.
             self.ordered_tail_ts = if is_new && !reused {
                 (ts >= tail).then_some(ts)
-            } else if self.eviction_clock.back() == Some(&compact_key) {
+            } else if self.eviction_clock.back() == Some(&Some(compact_key)) {
                 Some(tail.max(ts))
             } else {
                 None
@@ -415,15 +463,38 @@ impl FlowTracker {
         }
     }
 
+    #[inline]
+    fn push_clock(&mut self, key: CompactFlowKey, ts: f64) {
+        if let Some(index) = &mut self.expiry_index {
+            let position = index.front + self.eviction_clock.len();
+            // After one table's worth of appends, discard stale positions and
+            // compact holes. Rebuild only if capacity needs another sweep.
+            if position >= self.max_flows * 2 || !ts.is_finite() {
+                self.expiry_index = None;
+                self.eviction_clock.retain(Option::is_some);
+            } else {
+                index.slots.push(ExpirySlot {
+                    last_seen: ts,
+                    position,
+                });
+            }
+        }
+        self.eviction_clock.push_back(Some(key));
+    }
+
     // A bounded second-chance clock keeps recently used flows without sorting
     // the entire table for every insert. Each reference buys one extra pass.
     fn evict_one(&mut self, ts: f64, out: Option<&mut Vec<ExpiredFlowEvent>>) {
-        self.ordered_tail_ts = None;
+        let mut rotations = 0;
         loop {
-            let key = self
+            let slot = self
                 .eviction_clock
                 .pop_front()
                 .expect("nonempty bounded flow clock");
+            if let Some(index) = &mut self.expiry_index {
+                index.front += 1;
+            }
+            let Some(key) = slot else { continue };
             let referenced = match (&mut self.store, key) {
                 (FlowStore::Full(flows), key) => flows
                     .get_mut(&key.to_flow_key())
@@ -437,13 +508,23 @@ impl FlowTracker {
             };
             match referenced {
                 Some(true) => {
-                    self.eviction_clock.push_back(key);
+                    if self.expiry_index.is_some() {
+                        self.push_clock(key, self.last_seen(key).expect("referenced flow"));
+                    } else {
+                        self.eviction_clock.push_back(Some(key));
+                    }
+                    rotations += 1;
                     continue;
                 }
                 None => continue,
                 Some(false) => {}
             }
 
+            // Removing the head after zero or one complete turn preserves order.
+            // Only a partial rotation moves older entries behind newer ones.
+            if rotations != 0 && rotations != self.len() {
+                self.ordered_tail_ts = None;
+            }
             self.remove_flow(key, ts, ExpiredFlowReason::Eviction, out);
             return;
         }
@@ -505,7 +586,7 @@ impl FlowTracker {
     }
 
     /// Sweep at an ordered capture-time checkpoint, including the final frame.
-    pub fn expire_at(&mut self, now: f64, mut out: Option<&mut Vec<ExpiredFlowEvent>>) -> usize {
+    pub fn expire_at(&mut self, now: f64, out: Option<&mut Vec<ExpiredFlowEvent>>) -> usize {
         self.application.advance(now);
         self.last_prune = now;
         if (self.timeout_secs <= 0.0 || now - self.oldest_last_seen <= self.timeout_secs)
@@ -514,6 +595,70 @@ impl FlowTracker {
             return 0;
         }
 
+        self.sweep_flows(now, out)
+    }
+
+    // Only build this for sustained pressure on an unordered clock. A single
+    // bulk timeout or a table that never fills needs no additional storage.
+    fn index_clock(&mut self) {
+        #[cfg(test)]
+        {
+            self.full_scans += 1;
+        }
+        let mut slots = Vec::with_capacity(self.max_flows);
+        for (position, &slot) in self.eviction_clock.iter().enumerate() {
+            let last_seen = self
+                .last_seen(slot.expect("dense clock"))
+                .expect("tracked flow");
+            if !last_seen.is_finite() {
+                return;
+            }
+            slots.push(ExpirySlot {
+                last_seen,
+                position,
+            });
+        }
+        self.expiry_index = Some(ExpiryIndex {
+            slots: slots.into(),
+            front: 0,
+        });
+    }
+
+    fn sweep_index(&mut self, now: f64, mut out: Option<&mut Vec<ExpiredFlowEvent>>) -> usize {
+        let mut index = self.expiry_index.take().expect("indexed clock");
+        let mut removed = 0;
+        while let Some(slot) = index.slots.peek()
+            && now - slot.last_seen > self.timeout_secs
+        {
+            let slot = index.slots.pop().expect("due slot");
+            let Some(i) = slot.position.checked_sub(index.front) else {
+                // Evicted or given a second chance in a new position.
+                continue;
+            };
+            let key = self.eviction_clock[i].expect("indexed clock entry");
+            let last_seen = self.last_seen(key).expect("tracked flow");
+            if now - last_seen > self.timeout_secs {
+                self.eviction_clock[i] = None;
+                self.remove_flow(key, now, ExpiredFlowReason::Timeout, out.as_deref_mut());
+                removed += 1;
+            } else {
+                // A refresh or tuple replacement postponed this slot's timeout.
+                index.slots.push(ExpirySlot { last_seen, ..slot });
+            }
+        }
+        self.oldest_last_seen = index.slots.peek().map_or(f64::INFINITY, |s| s.last_seen);
+        if self.len() <= self.max_flows / 2 {
+            self.retain_clock(|tracker, key| tracker.last_seen(key));
+        } else {
+            self.expiry_index = Some(index);
+        }
+        removed
+    }
+
+    fn sweep_flows(&mut self, now: f64, mut out: Option<&mut Vec<ExpiredFlowEvent>>) -> usize {
+        if self.expiry_index.is_some() {
+            return self.sweep_index(now, out);
+        }
         let len = self.eviction_clock.len();
         if len > 0 && len == self.len() && len <= self.max_flows {
             let sparse = len < self.max_flows / 32;
@@ -523,10 +668,10 @@ impl FlowTracker {
                 && (sparse
                     || len < 256
                     || self
-                        .last_seen(self.eviction_clock[len / 2])
+                        .last_seen(self.eviction_clock[len / 2].expect("dense clock"))
                         .is_some_and(|mid| now - mid <= self.timeout_secs))
             {
-                while let Some(&key) = self.eviction_clock.front() {
+                while let Some(&Some(key)) = self.eviction_clock.front() {
                     let ts = self.last_seen(key).expect("tracked clock entry");
                     if now - ts > self.timeout_secs {
                         self.eviction_clock.pop_front();
@@ -561,6 +706,10 @@ impl FlowTracker {
             }
         }
 
+        #[cfg(test)]
+        {
+            self.full_scans += 1;
+        }
         let collect = out.is_some();
         let (stats_expired, stats_evicted) = (&mut self.stats.expired, &mut self.stats.evicted);
         let mut record_expired =
@@ -738,10 +887,15 @@ impl FlowTracker {
     }
 
     fn retain_clock(&mut self, mut keep: impl FnMut(&mut Self, CompactFlowKey) -> Option<f64>) {
+        #[cfg(test)]
+        {
+            self.full_scans += 1;
+        }
         let mut clock = std::mem::take(&mut self.eviction_clock);
         let mut tail = Some(f64::NEG_INFINITY);
         let mut oldest = f64::INFINITY;
-        clock.retain(|&key| {
+        clock.retain(|&slot| {
+            let Some(key) = slot else { return false };
             if let Some(ts) = keep(self, key) {
                 tail = tail.filter(|&prev| ts >= prev).map(|_| ts);
                 oldest = if ts.is_nan() {
