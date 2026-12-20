@@ -51,7 +51,7 @@ impl PipelinePacketDispatcher<'_> {
         match self.capture_mode {
             CaptureMode::Offline => {
                 if self.senders[shard].send(input).is_err() {
-                    self.record_dispatch_drop(accounting);
+                    self.stats.record_dispatch_drop();
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::BrokenPipe,
                         format!(
@@ -71,14 +71,14 @@ impl PipelinePacketDispatcher<'_> {
                         Some(accounting.dispatched_frames.unwrap_or(0).saturating_add(1));
                 }
                 Err(crossbeam_channel::TrySendError::Full(input)) => {
-                    self.record_dispatch_drop(accounting);
+                    self.stats.record_dispatch_drop();
                     if let pipeline::WorkerInput::Packet(dropped) = input {
                         self.buffer_pool.release(dropped.data);
                     }
                     tracing::trace!(shard, "worker channel full, dropping live packet");
                 }
                 Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
-                    self.record_dispatch_drop(accounting);
+                    self.stats.record_dispatch_drop();
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::BrokenPipe,
                         format!("pipeline worker {} stopped during live capture", shard),
@@ -89,11 +89,6 @@ impl PipelinePacketDispatcher<'_> {
         }
 
         Ok(())
-    }
-
-    fn record_dispatch_drop(&self, accounting: &mut RunAccounting) {
-        self.stats.record_dispatch_drop();
-        accounting.dispatch_drops = Some(accounting.dispatch_drops.unwrap_or(0).saturating_add(1));
     }
 }
 
@@ -155,7 +150,6 @@ pub(super) fn run_capture_pipeline(
     let num_workers = pipe.num_workers();
     accounting.worker_count = Some(num_workers);
     accounting.dispatched_frames = Some(0);
-    accounting.dispatch_drops = Some(0);
     accounting.worker_processed_frames = Some(0);
     accounting.worker_failures = Some(0);
     let capture_mode = cap.mode();
@@ -187,7 +181,7 @@ pub(super) fn run_capture_pipeline(
                 &mut savefile,
                 &mut boundary_packet,
                 accounting,
-                |accounting| dispatcher.record_dispatch_drop(accounting),
+                || dispatcher.stats.record_dispatch_drop(),
             )? {
                 CaptureRead::Packet(packet) => {
                     dispatcher.dispatch(&packet, accounting)?;
@@ -488,7 +482,6 @@ mod tests {
             };
             let mut accounting = RunAccounting {
                 dispatched_frames: Some(0),
-                dispatch_drops: Some(0),
                 ..RunAccounting::default()
             };
             let mut savefile = Some(&mut output);
@@ -498,7 +491,7 @@ mod tests {
                 &mut savefile,
                 &mut boundary_packet,
                 &mut accounting,
-                |accounting| dispatcher.record_dispatch_drop(accounting),
+                || dispatcher.stats.record_dispatch_drop(),
             )
             .unwrap() else {
                 panic!("expected an input packet")
@@ -510,7 +503,9 @@ mod tests {
 
             assert_eq!(accounting.frames_read, 1);
             assert_eq!(accounting.dispatched_frames, Some(0));
-            assert_eq!(accounting.dispatch_drops, Some(1));
+            assert_eq!(accounting.dispatch_drops, None);
+            assert_eq!(stats.take_dispatch_drops_interval(), 1);
+            assert_eq!(stats.take_dispatch_drops_interval(), 0);
             assert_eq!(stats.dispatch_drops_total(), 1);
             assert_eq!(
                 receiver.len(),
@@ -528,6 +523,20 @@ mod tests {
                 receiver.try_recv().is_err(),
                 "no second packet should be queued"
             );
+
+            // A stopped worker is fatal in either mode, even after an interval reset.
+            drop(receiver);
+            for mode in [CaptureMode::Live, CaptureMode::Offline] {
+                dispatcher.capture_mode = mode;
+                let err = dispatcher.dispatch(&packet, &mut accounting).unwrap_err();
+                assert_eq!(
+                    err.downcast_ref::<std::io::Error>().unwrap().kind(),
+                    std::io::ErrorKind::BrokenPipe
+                );
+                assert_eq!(stats.take_dispatch_drops_interval(), 1);
+            }
+            assert_eq!(stats.dispatch_drops_total(), 3);
+            assert_eq!(accounting.dispatched_frames, Some(0));
 
             let parsed =
                 protocol::parse_packet_with_linktype(&accepted.data, protocol::LinkType::Ethernet)

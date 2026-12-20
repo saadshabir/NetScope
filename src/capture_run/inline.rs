@@ -264,7 +264,7 @@ pub(super) fn run_capture_inline(
                 &mut savefile,
                 &mut boundary_packet,
                 accounting,
-                |_| {},
+                || {},
             )? {
                 CaptureRead::Packet(packet) => Some(packet),
                 CaptureRead::Idle => None,
