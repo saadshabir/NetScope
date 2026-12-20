@@ -395,7 +395,7 @@ fn read_and_save_packet<'a>(
     savefile: &mut Option<&mut RotatingSavefile>,
     boundary_packet: &'a mut Option<(pcap::PacketHeader, Vec<u8>)>,
     accounting: &mut RunAccounting,
-    on_dispatch_drop: impl FnOnce(&mut RunAccounting),
+    on_dispatch_drop: impl FnOnce(),
 ) -> Result<CaptureRead<'a>, pcap::Error> {
     let (read, opened) = if let Some(writer) = savefile.as_mut().filter(|w| w.needs_segment()) {
         // Opening a segment needs the same capture handle that owns the packet.
@@ -422,7 +422,7 @@ fn read_and_save_packet<'a>(
                 accounting
                     .output_errors
                     .push(format!("pcap output error: {err}"));
-                on_dispatch_drop(accounting);
+                on_dispatch_drop();
             })?;
     }
     Ok(read)

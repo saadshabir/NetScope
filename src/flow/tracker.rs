@@ -2,13 +2,9 @@ use ahash::{AHashMap, AHashSet};
 use std::cmp::Ordering;
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, VecDeque};
-#[cfg(test)]
-use std::net::IpAddr;
 
 use crate::protocol::{NetworkHeader, ParsedPacket, TransportHeader};
 
-#[cfg(test)]
-use super::Endpoint;
 use super::application::ApplicationFlows;
 use super::{
     CompactFlowKey, ExpiredFlowEvent, ExpiredFlowReason, FlowDelta, FlowEntry, FlowKey, FlowKeyV4,
@@ -203,62 +199,6 @@ impl FlowTracker {
 
     pub fn is_scale_mode(&self) -> bool {
         matches!(self.store, FlowStore::Scale { .. })
-    }
-
-    /// Insert synthetic IPv4 flows directly into the table for focused tests.
-    #[cfg(test)]
-    pub fn insert_synthetic_ipv4_flows(&mut self, count: usize) {
-        #[inline]
-        fn ip_from_index(prefix_a: u8, prefix_b: u8, idx: u32) -> std::net::Ipv4Addr {
-            std::net::Ipv4Addr::new(
-                prefix_a,
-                prefix_b,
-                ((idx >> 8) & 0xFF) as u8,
-                (idx & 0xFF) as u8,
-            )
-        }
-
-        let previous_len = self.len();
-        match &mut self.store {
-            FlowStore::Scale { flows_v4, .. } => {
-                for i in 0..count as u32 {
-                    let src_ip = ip_from_index(10, ((i >> 16) & 0xFF) as u8, i);
-                    let dst_ip = ip_from_index(172, 16, i);
-                    let src_port = 1024 + (i % 48_000) as u16;
-                    let dst_port = 80;
-                    let (key, _dir) =
-                        FlowKeyV4::new(FlowProtocol::Tcp, src_ip, src_port, dst_ip, dst_port);
-
-                    flows_v4
-                        .entry(key)
-                        .or_insert_with(|| ScaleFlowEntry::new(0.0, FlowProtocol::Tcp));
-                }
-            }
-            FlowStore::Full(flows) => {
-                for i in 0..count as u32 {
-                    let src = Endpoint {
-                        ip: IpAddr::V4(ip_from_index(10, ((i >> 16) & 0xFF) as u8, i)),
-                        port: 1024 + (i % 48_000) as u16,
-                    };
-                    let dst = Endpoint {
-                        ip: IpAddr::V4(ip_from_index(172, 16, i)),
-                        port: 80,
-                    };
-                    let (key, _dir) = FlowKey::new(FlowProtocol::Tcp, src, dst);
-                    flows
-                        .entry(key)
-                        .or_insert_with(|| FlowEntry::new(0.0, FlowProtocol::Tcp));
-                }
-            }
-        }
-
-        self.stats.created = self
-            .stats
-            .created
-            .saturating_add(self.len().saturating_sub(previous_len) as u64);
-        if self.len() > previous_len {
-            self.oldest_last_seen = self.oldest_last_seen.min(0.0);
-        }
     }
 
     /// Age pending DNS queries without changing flow timestamps or firing a flow checkpoint.
@@ -589,9 +529,7 @@ impl FlowTracker {
     pub fn expire_at(&mut self, now: f64, out: Option<&mut Vec<ExpiredFlowEvent>>) -> usize {
         self.application.advance(now);
         self.last_prune = now;
-        if (self.timeout_secs <= 0.0 || now - self.oldest_last_seen <= self.timeout_secs)
-            && (self.max_flows == 0 || self.len() <= self.max_flows)
-        {
+        if self.timeout_secs <= 0.0 || now - self.oldest_last_seen <= self.timeout_secs {
             return 0;
         }
 
@@ -660,7 +598,7 @@ impl FlowTracker {
             return self.sweep_index(now, out);
         }
         let len = self.eviction_clock.len();
-        if len > 0 && len == self.len() && len <= self.max_flows {
+        if len > 0 && len == self.len() {
             let sparse = len < self.max_flows / 32;
             // For a large ordered clock, sample its midpoint. When at least
             // half the table is due, sequential hash-table retain is cheaper.
@@ -711,175 +649,61 @@ impl FlowTracker {
             self.full_scans += 1;
         }
         let collect = out.is_some();
-        let (stats_expired, stats_evicted) = (&mut self.stats.expired, &mut self.stats.evicted);
-        let mut record_expired =
-            |key, reason: ExpiredFlowReason, mut flow: Option<FlowSnapshot>| {
-                self.application.remove(key, flow.as_mut());
-                match reason {
-                    ExpiredFlowReason::Timeout => {
-                        *stats_expired = stats_expired.saturating_add(1);
-                    }
-                    ExpiredFlowReason::Eviction => {
-                        *stats_evicted = stats_evicted.saturating_add(1);
-                    }
-                }
-                if let (Some(buf), Some(flow)) = (out.as_mut(), flow) {
-                    (**buf).push(ExpiredFlowEvent {
-                        ts: now,
-                        reason,
-                        flow,
-                    });
-                }
-            };
-
         let mut removed = 0;
         let mut oldest_last_seen = f64::INFINITY;
+        let mut timed_out = |last_seen: f64| {
+            if now - last_seen > self.timeout_secs {
+                removed += 1;
+                true
+            } else {
+                oldest_last_seen = if last_seen.is_nan() {
+                    f64::NEG_INFINITY
+                } else {
+                    oldest_last_seen.min(last_seen)
+                };
+                false
+            }
+        };
+        let mut record_timeout = |key, mut flow: Option<FlowSnapshot>| {
+            self.application.remove(key, flow.as_mut());
+            if let (Some(buf), Some(flow)) = (out.as_mut(), flow) {
+                buf.push(ExpiredFlowEvent {
+                    ts: now,
+                    reason: ExpiredFlowReason::Timeout,
+                    flow,
+                });
+            }
+        };
+
         match &mut self.store {
-            FlowStore::Full(flows) => {
-                if self.timeout_secs > 0.0 {
-                    flows.retain(|key, entry| {
-                        if now - entry.last_seen > self.timeout_secs {
-                            removed += 1;
-                            record_expired(
-                                CompactFlowKey::from_flow_key(key).expect("tracked flow key"),
-                                ExpiredFlowReason::Timeout,
-                                collect.then(|| FlowSnapshot::from_entry(key, entry)),
-                            );
-                            false
-                        } else {
-                            oldest_last_seen = if entry.last_seen.is_nan() {
-                                f64::NEG_INFINITY
-                            } else {
-                                oldest_last_seen.min(entry.last_seen)
-                            };
-                            true
-                        }
-                    });
+            FlowStore::Full(flows) => flows.retain(|key, entry| {
+                if !timed_out(entry.last_seen) {
+                    return true;
                 }
-
-                if self.max_flows > 0 && flows.len() > self.max_flows {
-                    let mut entries: Vec<(FlowKey, f64)> = flows
-                        .iter()
-                        .map(|(key, entry)| (key.clone(), entry.last_seen))
-                        .collect();
-                    entries.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(Ordering::Equal));
-                    let excess = flows.len() - self.max_flows;
-                    for (key, _) in entries.into_iter().take(excess) {
-                        if let Some(entry) = flows.remove(&key) {
-                            removed += 1;
-                            record_expired(
-                                CompactFlowKey::from_flow_key(&key).expect("tracked flow key"),
-                                ExpiredFlowReason::Eviction,
-                                collect.then(|| FlowSnapshot::from_entry(&key, &entry)),
-                            );
-                        }
-                    }
-                }
-            }
+                record_timeout(
+                    CompactFlowKey::from_flow_key(key).expect("tracked flow key"),
+                    collect.then(|| FlowSnapshot::from_entry(key, entry)),
+                );
+                false
+            }),
             FlowStore::Scale { flows_v4, flows_v6 } => {
-                if self.timeout_secs > 0.0 {
-                    flows_v4.retain(|key, entry| {
-                        if now - entry.last_seen() > self.timeout_secs {
-                            removed += 1;
-                            record_expired(
-                                CompactFlowKey::V4(*key),
-                                ExpiredFlowReason::Timeout,
-                                collect.then(|| {
-                                    FlowSnapshot::from_scale_entry(
-                                        &CompactFlowKey::V4(*key).to_flow_key(),
-                                        entry,
-                                    )
-                                }),
-                            );
-                            false
-                        } else {
-                            let last_seen = entry.last_seen();
-                            oldest_last_seen = if last_seen.is_nan() {
-                                f64::NEG_INFINITY
-                            } else {
-                                oldest_last_seen.min(last_seen)
-                            };
-                            true
-                        }
-                    });
-                    flows_v6.retain(|key, entry| {
-                        if now - entry.last_seen() > self.timeout_secs {
-                            removed += 1;
-                            record_expired(
-                                CompactFlowKey::V6(*key),
-                                ExpiredFlowReason::Timeout,
-                                collect.then(|| {
-                                    FlowSnapshot::from_scale_entry(
-                                        &CompactFlowKey::V6(*key).to_flow_key(),
-                                        entry,
-                                    )
-                                }),
-                            );
-                            false
-                        } else {
-                            let last_seen = entry.last_seen();
-                            oldest_last_seen = if last_seen.is_nan() {
-                                f64::NEG_INFINITY
-                            } else {
-                                oldest_last_seen.min(last_seen)
-                            };
-                            true
-                        }
-                    });
-                }
-
-                let total_len = flows_v4.len() + flows_v6.len();
-                if self.max_flows > 0 && total_len > self.max_flows {
-                    let mut entries: Vec<(CompactFlowKey, f64)> = Vec::with_capacity(total_len);
-                    entries.extend(
-                        flows_v4
-                            .iter()
-                            .map(|(key, entry)| (CompactFlowKey::V4(*key), entry.last_seen())),
-                    );
-                    entries.extend(
-                        flows_v6
-                            .iter()
-                            .map(|(key, entry)| (CompactFlowKey::V6(*key), entry.last_seen())),
-                    );
-                    entries.sort_unstable_by(|a, b| a.1.total_cmp(&b.1));
-                    let excess = total_len - self.max_flows;
-                    for (key, _) in entries.into_iter().take(excess) {
-                        match key {
-                            CompactFlowKey::V4(v4) => {
-                                if let Some(entry) = flows_v4.remove(&v4) {
-                                    removed += 1;
-                                    let flow_key = CompactFlowKey::V4(v4).to_flow_key();
-                                    record_expired(
-                                        CompactFlowKey::V4(v4),
-                                        ExpiredFlowReason::Eviction,
-                                        collect.then(|| {
-                                            FlowSnapshot::from_scale_entry(&flow_key, &entry)
-                                        }),
-                                    );
-                                }
-                            }
-                            CompactFlowKey::V6(v6) => {
-                                if let Some(entry) = flows_v6.remove(&v6) {
-                                    removed += 1;
-                                    let flow_key = CompactFlowKey::V6(v6).to_flow_key();
-                                    record_expired(
-                                        CompactFlowKey::V6(v6),
-                                        ExpiredFlowReason::Eviction,
-                                        collect.then(|| {
-                                            FlowSnapshot::from_scale_entry(&flow_key, &entry)
-                                        }),
-                                    );
-                                }
-                            }
-                        }
+                let mut retain = |key: CompactFlowKey, entry: &ScaleFlowEntry| {
+                    if !timed_out(entry.last_seen()) {
+                        return true;
                     }
-                }
+                    record_timeout(
+                        key,
+                        collect.then(|| FlowSnapshot::from_scale_entry(&key.to_flow_key(), entry)),
+                    );
+                    false
+                };
+                flows_v4.retain(|key, entry| retain(CompactFlowKey::V4(*key), entry));
+                flows_v6.retain(|key, entry| retain(CompactFlowKey::V6(*key), entry));
             }
         }
 
-        if self.timeout_secs > 0.0 {
-            self.oldest_last_seen = oldest_last_seen;
-        }
+        self.stats.expired = self.stats.expired.saturating_add(removed as u64);
+        self.oldest_last_seen = oldest_last_seen;
         if removed > 0 && self.max_flows > 0 {
             self.retain_clock(|tracker, key| tracker.last_seen(key));
         }
