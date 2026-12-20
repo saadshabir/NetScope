@@ -814,33 +814,30 @@ mod tests {
     }
 
     #[test]
-    fn maybe_expire_collect_reports_timeout_reason() {
-        let mut tracker = FlowTracker::new(1.0, 1000, false, false, false);
-        tracker.insert_synthetic_ipv4_flows(1);
-
-        let mut events = Vec::new();
-        let removed = tracker.maybe_expire_collect(2.0, &mut events);
-        assert_eq!(removed, 1);
-        assert_eq!(events.len(), 1);
-        assert_eq!(events[0].reason, ExpiredFlowReason::Timeout);
-        assert_eq!(tracker.stats().created, 1);
-        assert_eq!(tracker.stats().expired, 1);
-        assert_eq!(tracker.stats().evicted, 0);
-    }
-
-    #[test]
-    fn maybe_expire_collect_reports_eviction_reason() {
-        let mut tracker = FlowTracker::new(0.0, 1, false, false, false);
-        tracker.insert_synthetic_ipv4_flows(2);
-
-        let mut events = Vec::new();
-        let removed = tracker.maybe_expire_collect(2.0, &mut events);
-        assert_eq!(removed, 1);
-        assert_eq!(events.len(), 1);
-        assert_eq!(events[0].reason, ExpiredFlowReason::Eviction);
-        assert_eq!(tracker.stats().created, 2);
-        assert_eq!(tracker.stats().expired, 0);
-        assert_eq!(tracker.stats().evicted, 1);
+    fn one_slot_budget_evicts_on_insertion_and_times_out_the_survivor() {
+        for deep in [false, true] {
+            for first_ipv6 in [false, true] {
+                let mut tracker = FlowTracker::new(1.0, 1, deep, deep, deep);
+                let mut events = Vec::new();
+                for (ipv6, port) in [(first_ipv6, 1001), (!first_ipv6, 1002)] {
+                    let frame = clock_test_frame(ipv6, port, false);
+                    let packet = parse_packet_with_linktype(&frame, LinkType::Ethernet).unwrap();
+                    tracker.observe_collect(1.0, frame.len() as u64, &packet, &mut events);
+                    assert_eq!(tracker.len(), 1);
+                }
+                assert_eq!(events.len(), 1);
+                assert_eq!(events[0].reason, ExpiredFlowReason::Eviction);
+                assert_eq!(events[0].flow.endpoint_a.port, 1001);
+                assert_eq!(tracker.maybe_expire_collect(3.0, &mut events), 1);
+                assert!(tracker.is_empty());
+                assert_eq!(events.len(), 2);
+                assert_eq!(events[1].reason, ExpiredFlowReason::Timeout);
+                assert_eq!(events[1].flow.endpoint_a.port, 1002);
+                assert_eq!(tracker.stats().created, 2);
+                assert_eq!(tracker.stats().expired, 1);
+                assert_eq!(tracker.stats().evicted, 1);
+            }
+        }
     }
 
     #[test]
