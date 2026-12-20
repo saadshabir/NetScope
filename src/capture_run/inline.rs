@@ -25,19 +25,6 @@ struct InlineKernelStats {
     initialized: bool,
 }
 
-#[derive(Debug, Clone, Copy, Default)]
-struct PcapDropSnapshot {
-    dropped_total: u64,
-    if_dropped_total: u64,
-}
-
-#[cfg(feature = "dashboard")]
-#[derive(Debug, Clone, Copy, Default)]
-struct PcapDropDelta {
-    dropped: u64,
-    if_dropped: u64,
-}
-
 impl InlineKernelStats {
     fn update_totals(&mut self, dropped_total: u64, if_dropped_total: u64) {
         let dropped_delta = if self.initialized {
@@ -81,6 +68,89 @@ impl InlineKernelStats {
         self.dropped_interval_web = 0;
         self.if_dropped_interval_web = 0;
         (dropped, if_dropped)
+    }
+}
+
+#[cfg(feature = "dashboard")]
+struct InlineWebTicks {
+    last: Instant,
+    bytes: u64,
+    packets: u64,
+    frame_seq: u64,
+    alerts_sent: u64,
+}
+
+#[cfg(feature = "dashboard")]
+impl InlineWebTicks {
+    fn tick(
+        &mut self,
+        now: Instant,
+        config: &RuntimeConfig,
+        accounting: &RunAccounting,
+        flow_tracker: &mut flow::FlowTracker,
+        kernel_stats: &mut InlineKernelStats,
+    ) -> web::messages::StatsTick {
+        let interval = now.duration_since(self.last);
+        let elapsed = interval.as_secs_f64().max(0.001);
+        let web_tick_bytes = accounting.input_wire_bytes - self.bytes;
+        let web_tick_packets = accounting.frames_read - self.packets;
+        let mbps = web_tick_bytes as f64 * 8.0 / elapsed / 1_000_000.0;
+        let pps = web_tick_packets as f64 / elapsed;
+        let active_flows = flow_tracker.len();
+
+        let top_deltas = flow_tracker.top_flows_with_snapshot(config.web.top_n);
+        let top_flows: Vec<web::messages::FlowInfo> = top_deltas
+            .iter()
+            .map(|(delta, snap)| {
+                web::messages::FlowInfo::from_snapshot_delta(snap, delta.delta_bytes, elapsed)
+            })
+            .collect();
+        let (kernel_drops, kernel_if_drops) = kernel_stats.take_web_interval();
+        let available = kernel_stats.initialized;
+        let kernel_drops_total = available.then_some(kernel_stats.dropped_total);
+        let kernel_if_drops_total = available.then_some(kernel_stats.if_dropped_total);
+
+        metrics::observe_tick(
+            web_tick_bytes,
+            web_tick_packets,
+            active_flows,
+            None,
+            kernel_drops_total,
+            kernel_if_drops_total,
+        );
+
+        let timestamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        let tick = web::messages::StatsTick {
+            ts: timestamp.as_secs_f64(),
+            frame_seq: self.frame_seq,
+            server_ts: timestamp.as_millis() as u64,
+            interval_ms: (interval.as_millis() as u64).max(1),
+            bytes: web_tick_bytes,
+            packets: web_tick_packets,
+            mbps,
+            pps,
+            active_flows,
+            alerts_total: config
+                .analysis
+                .anomalies
+                .has_enabled_detector()
+                .then_some(accounting.alerts_emitted),
+            dispatch_drops: None,
+            dispatch_drops_total: None,
+            kernel_drops: available.then_some(kernel_drops),
+            kernel_drops_total,
+            kernel_if_drops: available.then_some(kernel_if_drops),
+            kernel_if_drops_total,
+            top_flows,
+        };
+
+        self.frame_seq = self.frame_seq.wrapping_add(1);
+        self.last = now;
+        self.bytes = accounting.input_wire_bytes;
+        self.packets = accounting.frames_read;
+        tick
     }
 }
 
@@ -163,15 +233,20 @@ pub(super) fn run_capture_inline(
     let mut kernel_stats = InlineKernelStats::default();
     let mut live_stats_poll_last = cap.start_live_stats_poll();
 
-    // Web dashboard tick state
     #[cfg(feature = "dashboard")]
-    let mut web_tick_last = Instant::now();
+    let mut web_ticks = InlineWebTicks {
+        last: Instant::now(),
+        bytes: accounting.input_wire_bytes,
+        packets: accounting.frames_read,
+        frame_seq: 0,
+        alerts_sent: 0,
+    };
+    // Reserve one slot before sampling starts so a full queue cannot crowd
+    // out the final alert total. Packet processing still never waits for web I/O.
     #[cfg(feature = "dashboard")]
-    let mut web_last_bytes = accounting.input_wire_bytes;
-    #[cfg(feature = "dashboard")]
-    let mut web_last_packets = accounting.frames_read;
-    #[cfg(feature = "dashboard")]
-    let mut web_frame_seq: u64 = 0;
+    let final_tick = web_handle
+        .filter(|_| config.analysis.anomalies.has_enabled_detector())
+        .and_then(|handle| handle.event_tx.try_reserve().ok());
 
     emit_capture_ready(config, None);
 
@@ -353,19 +428,23 @@ pub(super) fn run_capture_inline(
                 let pps = stats_packets as f64 / elapsed;
                 let active_flows = flow_tracker.len();
                 let (kernel_drops, kernel_if_drops) = kernel_stats.take_stats_interval();
-                let kernel_snapshot = PcapDropSnapshot {
-                    dropped_total: kernel_stats.dropped_total,
-                    if_dropped_total: kernel_stats.if_dropped_total,
-                };
                 println!(
                     "[stats] {:.2} Mbps | {:.0} pps | {} flows | kdrop={} (total={}) ifdrop={} (total={})",
                     mbps,
                     pps,
                     active_flows,
-                    kernel_drops,
-                    kernel_snapshot.dropped_total,
-                    kernel_if_drops,
-                    kernel_snapshot.if_dropped_total
+                    super::drop_count(kernel_stats.initialized.then_some(kernel_drops)),
+                    super::drop_count(
+                        kernel_stats
+                            .initialized
+                            .then_some(kernel_stats.dropped_total)
+                    ),
+                    super::drop_count(kernel_stats.initialized.then_some(kernel_if_drops)),
+                    super::drop_count(
+                        kernel_stats
+                            .initialized
+                            .then_some(kernel_stats.if_dropped_total)
+                    )
                 );
 
                 if config.stats.top_flows > 0 {
@@ -381,87 +460,27 @@ pub(super) fn run_capture_inline(
                 stats_last_packets = accounting.frames_read;
             }
 
-            // Web dashboard tick
             #[cfg(feature = "dashboard")]
-            if let Some(handle) = web_handle {
-                let now = Instant::now();
-                if now.duration_since(web_tick_last).as_millis() as u64 >= config.web.tick_ms {
-                    let elapsed = now.duration_since(web_tick_last).as_secs_f64().max(0.001);
-                    let web_tick_bytes = accounting.input_wire_bytes - web_last_bytes;
-                    let web_tick_packets = accounting.frames_read - web_last_packets;
-                    let mbps = web_tick_bytes as f64 * 8.0 / elapsed / 1_000_000.0;
-                    let pps = web_tick_packets as f64 / elapsed;
-                    let active_flows = flow_tracker.len();
-
-                    let top_deltas = flow_tracker.top_flows_with_snapshot(config.web.top_n);
-                    let top_flows: Vec<web::messages::FlowInfo> = top_deltas
-                        .iter()
-                        .map(|(delta, snap)| {
-                            web::messages::FlowInfo::from_snapshot_delta(
-                                snap,
-                                delta.delta_bytes,
-                                elapsed,
-                            )
-                        })
-                        .collect();
-                    let (kernel_drops, kernel_if_drops) = kernel_stats.take_web_interval();
-                    let kernel_snapshot = PcapDropSnapshot {
-                        dropped_total: kernel_stats.dropped_total,
-                        if_dropped_total: kernel_stats.if_dropped_total,
-                    };
-                    let kernel_delta = PcapDropDelta {
-                        dropped: kernel_drops,
-                        if_dropped: kernel_if_drops,
-                    };
-
-                    metrics::observe_tick(
-                        web_tick_bytes,
-                        web_tick_packets,
-                        active_flows,
-                        0,
-                        kernel_delta.dropped,
-                        kernel_delta.if_dropped,
-                    );
-                    metrics::set_anomaly_saturation(anomaly_detector.saturation());
-
-                    let tick = web::messages::StatsTick {
-                        ts: std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .unwrap_or_default()
-                            .as_secs_f64(),
-                        frame_seq: web_frame_seq,
-                        server_ts: std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .unwrap_or_default()
-                            .as_millis() as u64,
-                        interval_ms: config.web.tick_ms,
-                        bytes: web_tick_bytes,
-                        packets: web_tick_packets,
-                        mbps,
-                        pps,
-                        active_flows,
-                        dispatch_drops: 0,
-                        dispatch_drops_total: 0,
-                        kernel_drops: kernel_delta.dropped,
-                        kernel_drops_total: kernel_snapshot.dropped_total,
-                        kernel_if_drops: kernel_delta.if_dropped,
-                        kernel_if_drops_total: kernel_snapshot.if_dropped_total,
-                        top_flows,
-                    };
-
-                    if handle
-                        .event_tx
-                        .try_send(web::messages::CaptureEvent::Tick(tick))
-                        .is_err()
-                    {
-                        tracing::trace!("web event channel full, dropping stats tick");
-                    }
-
-                    web_frame_seq = web_frame_seq.wrapping_add(1);
-
-                    web_tick_last = now;
-                    web_last_bytes = accounting.input_wire_bytes;
-                    web_last_packets = accounting.frames_read;
+            if let Some(handle) = web_handle
+                && let now = Instant::now()
+                && now.duration_since(web_ticks.last).as_millis() >= config.web.tick_ms as u128
+            {
+                let tick = web_ticks.tick(
+                    now,
+                    config,
+                    accounting,
+                    &mut flow_tracker,
+                    &mut kernel_stats,
+                );
+                metrics::set_anomaly_saturation(anomaly_detector.saturation());
+                if handle
+                    .event_tx
+                    .try_send(web::messages::CaptureEvent::Tick(tick))
+                    .is_ok()
+                {
+                    web_ticks.alerts_sent = accounting.alerts_emitted;
+                } else {
+                    tracing::trace!("web event channel full, dropping stats tick");
                 }
             }
         }
@@ -484,6 +503,19 @@ pub(super) fn run_capture_inline(
     #[cfg(feature = "dashboard")]
     if web_handle.is_some() {
         metrics::set_anomaly_saturation(accounting.anomaly_saturation);
+    }
+    #[cfg(feature = "dashboard")]
+    if let Some(slot) = final_tick
+        && web_ticks.alerts_sent != accounting.alerts_emitted
+    {
+        let tick = web_ticks.tick(
+            Instant::now(),
+            config,
+            accounting,
+            &mut flow_tracker,
+            &mut kernel_stats,
+        );
+        slot.send(web::messages::CaptureEvent::Tick(tick));
     }
     accounting.output_errors.extend(output_sinks.take_errors());
 

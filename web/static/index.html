@@ -159,6 +159,7 @@ header .status {
 
 /* Cards row */
 .cards {
+  flex-wrap: wrap;
   grid-column: 1 / -1;
   display: flex;
   gap: 1px;
@@ -340,12 +341,20 @@ tbody tr.selected { background: #1f3a5f; }
       <div class="value green" id="cardFlows">--</div>
     </div>
     <div class="card">
-      <div class="label">Alerts</div>
-      <div class="value" id="cardAlerts" style="color:var(--yellow)">0</div>
+      <div class="label">Total Alerts</div>
+      <div class="value" id="cardAlerts" style="color:var(--yellow)">—</div>
     </div>
     <div class="card">
       <div class="label">Kernel Drops</div>
-      <div class="value" id="cardKernelDrops" style="color:var(--orange)">0</div>
+      <div class="value" id="cardKernelDrops" style="color:var(--orange)">—</div>
+    </div>
+    <div class="card">
+      <div class="label">Interface Drops</div>
+      <div class="value" id="cardInterfaceDrops" style="color:var(--orange)">—</div>
+    </div>
+    <div class="card">
+      <div class="label">Dispatch Drops</div>
+      <div class="value" id="cardDispatchDrops" style="color:var(--orange)">—</div>
     </div>
   </div>
 
@@ -407,7 +416,7 @@ tbody tr.selected { background: #1f3a5f; }
   <div class="panel" style="display:flex;flex-direction:column">
     <div class="tabs">
       <button class="tab active" data-tab="detail" onclick="switchTab('detail',this)">Packet Detail</button>
-      <button class="tab" data-tab="alerts" onclick="switchTab('alerts',this)">Alerts</button>
+      <button class="tab" data-tab="alerts" onclick="switchTab('alerts',this)">Recent Alerts</button>
     </div>
     <div class="panel-body" id="tabDetail">
       <div class="empty-state" id="detailEmpty">Select a packet to inspect</div>
@@ -418,7 +427,7 @@ tbody tr.selected { background: #1f3a5f; }
         <thead><tr><th>Time</th><th>Kind</th><th>Description</th></tr></thead>
         <tbody id="alertsBody"></tbody>
       </table>
-      <div class="empty-state" id="alertsEmpty">No alerts</div>
+      <div class="empty-state" id="alertsEmpty">No recent alerts received</div>
     </div>
   </div>
 </div>
@@ -447,7 +456,6 @@ const ALLOWED_UPDATE_INTERVALS = [33, 100, 250, 500, 1000];
 let ws = null;
 let selectedPacketId = null;
 let selectedPacketRow = null;
-let alertCount = 0;
 
 let clockOffsetMs = 0;
 let pingSentAtMs = 0;
@@ -467,6 +475,7 @@ let latestStatsTick = null;
 let statsDirty = false;
 let pendingPackets = [];
 let pendingAlerts = [];
+let resetAlertsPending = false;
 let rafScheduled = false;
 let forceRenderPending = false;
 let lastRenderAtMs = 0;
@@ -559,6 +568,13 @@ function togglePause() {
   syncControls();
 }
 
+function resetAlertView() {
+  ui.alertsBody.replaceChildren();
+  ui.alertsEmpty.style.display = '';
+  ui.cardAlerts.textContent = '—';
+  resetAlertsPending = false;
+}
+
 function connect() {
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
   ws = new WebSocket(`${proto}//${location.host}/ws`);
@@ -567,6 +583,8 @@ function connect() {
     resetLiveStreamTracking();
     pendingPackets = [];
     pendingAlerts = [];
+    resetAlertsPending = dashboardPaused;
+    if (!dashboardPaused) resetAlertView();
     statsDirty = false;
     forceRenderPending = false;
     lastRenderAtMs = 0;
@@ -721,6 +739,7 @@ function renderFrame(frameNow) {
   forceRenderPending = false;
   const renderTsMs = Date.now();
 
+  if (resetAlertsPending) resetAlertView();
   if (statsDirty && latestStatsTick) {
     renderStatsTick(latestStatsTick, renderTsMs);
     statsDirty = false;
@@ -748,14 +767,10 @@ function renderStatsTick(msg, renderTsMs) {
   if (ui.cardFlows && ui.cardFlows.textContent !== flowsText) {
     ui.cardFlows.textContent = flowsText;
   }
-  if (ui.cardKernelDrops) {
-    const kernelDropsTotal = Number(msg.kernel_drops_total || 0);
-    const ifDropsTotal = Number(msg.kernel_if_drops_total || 0);
-    const kernelText = `${kernelDropsTotal} / ${ifDropsTotal}`;
-    if (ui.cardKernelDrops.textContent !== kernelText) {
-      ui.cardKernelDrops.textContent = kernelText;
-    }
-  }
+  ui.cardAlerts.textContent = msg.alerts_total === null ? 'Disabled' : String(msg.alerts_total ?? '—');
+  ui.cardKernelDrops.textContent = String(msg.kernel_drops_total ?? '—');
+  ui.cardInterfaceDrops.textContent = String(msg.kernel_if_drops_total ?? '—');
+  ui.cardDispatchDrops.textContent = String(msg.dispatch_drops_total ?? '—');
 
   if (chartData.labels.length === 0 || renderTsMs - lastChartPointAtMs >= CHART_SAMPLE_INTERVAL_MS) {
     const label = new Date(renderTsMs).toLocaleTimeString([], {
@@ -1090,14 +1105,6 @@ function handlePacketDetail(detail) {
 // Alerts
 // ======================================================================
 function appendAlertRow(alert) {
-  alertCount++;
-  if (ui.cardAlerts) {
-    const nextAlerts = String(alertCount);
-    if (ui.cardAlerts.textContent !== nextAlerts) {
-      ui.cardAlerts.textContent = nextAlerts;
-    }
-  }
-
   const tbody = ui.alertsBody;
   const empty = ui.alertsEmpty;
   if (!tbody || !empty) {
@@ -1328,6 +1335,8 @@ function cacheUiElements() {
   ui.cardPps = document.getElementById('cardPps');
   ui.cardFlows = document.getElementById('cardFlows');
   ui.cardAlerts = document.getElementById('cardAlerts');
+  ui.cardInterfaceDrops = document.getElementById('cardInterfaceDrops');
+  ui.cardDispatchDrops = document.getElementById('cardDispatchDrops');
   ui.cardKernelDrops = document.getElementById('cardKernelDrops');
 
   ui.flowsBody = document.getElementById('flowsBody');

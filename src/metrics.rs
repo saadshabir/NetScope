@@ -9,14 +9,19 @@ use crate::analysis::anomaly::{AlertKind, AnomalySaturation};
 
 const PROMETHEUS_CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
 
+#[derive(Default, Clone, Copy)]
+struct DropTotals {
+    dispatch: Option<u64>,
+    kernel: Option<u64>,
+    interface: Option<u64>,
+}
+
 struct MetricsState {
     started_at: Instant,
     capture_bytes_total: AtomicU64,
     capture_packets_total: AtomicU64,
     active_flows: AtomicU64,
-    dispatch_drops_total: AtomicU64,
-    kernel_drops_total: AtomicU64,
-    kernel_if_drops_total: AtomicU64,
+    drops: Mutex<DropTotals>,
     anomaly_saturation: Mutex<AnomalySaturation>,
 }
 
@@ -27,9 +32,7 @@ impl MetricsState {
             capture_bytes_total: AtomicU64::new(0),
             capture_packets_total: AtomicU64::new(0),
             active_flows: AtomicU64::new(0),
-            dispatch_drops_total: AtomicU64::new(0),
-            kernel_drops_total: AtomicU64::new(0),
-            kernel_if_drops_total: AtomicU64::new(0),
+            drops: Mutex::default(),
             anomaly_saturation: Mutex::default(),
         }
     }
@@ -51,9 +54,9 @@ pub fn observe_tick(
     bytes: u64,
     packets: u64,
     active_flows: usize,
-    dispatch_drops: u64,
-    kernel_drops: u64,
-    kernel_if_drops: u64,
+    dispatch_total: Option<u64>,
+    kernel_total: Option<u64>,
+    interface_total: Option<u64>,
 ) {
     let state = metrics();
 
@@ -63,15 +66,12 @@ pub fn observe_tick(
     state
         .capture_packets_total
         .fetch_add(packets, Ordering::Relaxed);
-    state
-        .dispatch_drops_total
-        .fetch_add(dispatch_drops, Ordering::Relaxed);
-    state
-        .kernel_drops_total
-        .fetch_add(kernel_drops, Ordering::Relaxed);
-    state
-        .kernel_if_drops_total
-        .fetch_add(kernel_if_drops, Ordering::Relaxed);
+    // Use capture totals so the first successful pcap sample is included.
+    *state.drops.lock().unwrap_or_else(|e| e.into_inner()) = DropTotals {
+        dispatch: dispatch_total,
+        kernel: kernel_total,
+        interface: interface_total,
+    };
 
     let active_flows = active_flows.min(u64::MAX as usize) as u64;
     state.active_flows.store(active_flows, Ordering::Relaxed);
@@ -90,6 +90,32 @@ pub fn prometheus_content_type() -> &'static str {
     PROMETHEUS_CONTENT_TYPE
 }
 
+fn render_drop_totals(out: &mut String, drops: DropTotals) {
+    for (name, help, value) in [
+        (
+            "netscope_dispatch_drops_total",
+            "Total capture-to-worker dispatch drops.",
+            drops.dispatch,
+        ),
+        (
+            "netscope_kernel_drops_total",
+            "Total kernel/libpcap dropped packets.",
+            drops.kernel,
+        ),
+        (
+            "netscope_kernel_if_drops_total",
+            "Total interface-level dropped packets.",
+            drops.interface,
+        ),
+    ] {
+        if let Some(value) = value {
+            let _ = writeln!(out, "# HELP {name} {help}");
+            let _ = writeln!(out, "# TYPE {name} counter");
+            let _ = writeln!(out, "{name} {value}");
+        }
+    }
+}
+
 /// Render all metrics in Prometheus text exposition format.
 pub fn render_prometheus_text() -> String {
     let state = metrics();
@@ -97,9 +123,7 @@ pub fn render_prometheus_text() -> String {
     let capture_bytes_total = state.capture_bytes_total.load(Ordering::Relaxed);
     let capture_packets_total = state.capture_packets_total.load(Ordering::Relaxed);
     let active_flows = state.active_flows.load(Ordering::Relaxed);
-    let dispatch_drops_total = state.dispatch_drops_total.load(Ordering::Relaxed);
-    let kernel_drops_total = state.kernel_drops_total.load(Ordering::Relaxed);
-    let kernel_if_drops_total = state.kernel_if_drops_total.load(Ordering::Relaxed);
+    let drops = *state.drops.lock().unwrap_or_else(|e| e.into_inner());
     let anomaly_saturation = *state
         .anomaly_saturation
         .lock()
@@ -148,34 +172,7 @@ pub fn render_prometheus_text() -> String {
     let _ = writeln!(out, "# TYPE netscope_active_flows gauge");
     let _ = writeln!(out, "netscope_active_flows {}", active_flows);
 
-    let _ = writeln!(
-        out,
-        "# HELP netscope_dispatch_drops_total Total capture-to-worker dispatch drops."
-    );
-    let _ = writeln!(out, "# TYPE netscope_dispatch_drops_total counter");
-    let _ = writeln!(
-        out,
-        "netscope_dispatch_drops_total {}",
-        dispatch_drops_total
-    );
-
-    let _ = writeln!(
-        out,
-        "# HELP netscope_kernel_drops_total Total kernel/libpcap dropped packets."
-    );
-    let _ = writeln!(out, "# TYPE netscope_kernel_drops_total counter");
-    let _ = writeln!(out, "netscope_kernel_drops_total {}", kernel_drops_total);
-
-    let _ = writeln!(
-        out,
-        "# HELP netscope_kernel_if_drops_total Total interface-level dropped packets."
-    );
-    let _ = writeln!(out, "# TYPE netscope_kernel_if_drops_total counter");
-    let _ = writeln!(
-        out,
-        "netscope_kernel_if_drops_total {}",
-        kernel_if_drops_total
-    );
+    render_drop_totals(&mut out, drops);
 
     let _ = writeln!(
         out,
@@ -214,8 +211,26 @@ mod tests {
     use crate::analysis::anomaly::{AnomalySaturation, DetectorSaturation};
 
     #[test]
+    fn omit_unavailable_drop_series_but_keep_zero() {
+        let mut out = String::new();
+        super::render_drop_totals(&mut out, super::DropTotals::default());
+        assert!(out.is_empty());
+        super::render_drop_totals(
+            &mut out,
+            super::DropTotals {
+                dispatch: Some(0),
+                kernel: Some(3),
+                interface: Some(0),
+            },
+        );
+        assert!(out.contains("netscope_dispatch_drops_total 0"));
+        assert!(out.contains("netscope_kernel_drops_total 3"));
+        assert!(out.contains("netscope_kernel_if_drops_total 0"));
+    }
+
+    #[test]
     fn render_contains_expected_metric_families() {
-        observe_tick(10, 5, 3, 1, 2, 4);
+        observe_tick(10, 5, 3, Some(1), Some(2), Some(4));
         let saturation = AnomalySaturation {
             syn_flood: DetectorSaturation {
                 key_limit_rejections: 17,
@@ -233,9 +248,6 @@ mod tests {
         assert!(body.contains("netscope_capture_bytes_total"));
         assert!(body.contains("netscope_capture_packets_total"));
         assert!(body.contains("netscope_active_flows"));
-        assert!(body.contains("netscope_dispatch_drops_total"));
-        assert!(body.contains("netscope_kernel_drops_total"));
-        assert!(body.contains("netscope_kernel_if_drops_total"));
         assert!(body.lines().any(|line| line ==
             "netscope_anomaly_evidence_discards_total{detector=\"syn_flood\",reason=\"key_limit_rejections\"} 17"));
         assert!(body.lines().any(|line| line ==

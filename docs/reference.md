@@ -115,6 +115,12 @@ Capture metrics update on dashboard ticks and can lag behind packet processing. 
 
 `web.packet_buffer` counts retained samples. A detail request for an evicted sample receives a `packet_detail_expired` response with its packet ID.
 
+Each WebSocket frame carries the capture-wide alert count in `tick.alerts_total`. Zero means detection is active with no alerts. A null value means detection is disabled. Recent Alerts shows only events received by this connection and may omit events during pauses or skipped updates.
+
+If the connection restarts while paused, the visible alerts stay frozen until you resume. Inline capture sends a final frame when the alert count has changed since the last queued tick. After saving results, runs with alerts allow up to 100 ms for dashboard delivery. A slow or disconnected client can miss that frame. Use the run summary for the final count.
+
+The existing `dispatch_drops`, `kernel_drops`, and `kernel_if_drops` fields and their `_total` counterparts now accept JSON null. Clients that require integers must handle null before upgrading. Dispatch applies only to workers. Kernel and interface counts require a successful live capture sample. Unavailable counts appear as `—` on the dashboard and `unavailable` in periodic capture stats. Prometheus omits unavailable series and retains measured zeros under the existing `netscope_*_drops_total` names.
+
 The dashboard allows up to 32 WebSocket connections. Client messages and frames are limited to 4 KiB, with 60 requests per second per connection; clients exceeding these limits disconnect. Sends time out after five seconds. When ticks are delayed or dropped, queued dashboard samples are capped at 8,192 packets and 1,024 alerts; excess samples are omitted from the dashboard. Capture accounting and file outputs are unaffected.
 
 ## Remote dashboard

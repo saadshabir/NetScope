@@ -1,6 +1,10 @@
 mod inline;
 mod pipeline;
 
+fn drop_count(value: Option<u64>) -> String {
+    value.map_or_else(|| "unavailable".into(), |value| value.to_string())
+}
+
 use crate::capture_source::{CaptureMode, CaptureRead, CaptureSource};
 use crate::pcap_rotation::{RotatingSavefile, write_packet_to_savefile};
 use crate::runtime_config::RuntimeConfig;
@@ -126,6 +130,13 @@ pub(crate) fn run_capture(
 
     println!("{}", "=".repeat(50));
 
+    #[cfg(feature = "dashboard")]
+    if summary.alerts_emitted > 0
+        && let Some(handle) = web_handle
+    {
+        handle.finish();
+    }
+
     processing_result?;
     if !summary.output_errors.is_empty() {
         return Err(std::io::Error::other(format!(
@@ -231,12 +242,8 @@ fn print_run_summary(summary: &RunSummary) {
     println!("  Elapsed:            {:.3}s", summary.elapsed_wall_seconds);
     println!(
         "  Kernel/interface drops: {}/{}",
-        summary
-            .kernel_drops
-            .map_or_else(|| "unavailable".into(), |value| value.to_string()),
-        summary
-            .interface_drops
-            .map_or_else(|| "unavailable".into(), |value| value.to_string())
+        drop_count(summary.kernel_drops),
+        drop_count(summary.interface_drops)
     );
     if !summary.output_errors.is_empty() {
         println!("  Output errors:      {}", summary.output_errors.len());

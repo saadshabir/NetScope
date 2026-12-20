@@ -44,6 +44,12 @@ struct BroadcastFrame {
     json: Arc<str>,
 }
 
+#[derive(Clone)]
+enum Broadcast {
+    Frame(BroadcastFrame),
+    Drained(crossbeam_channel::Sender<()>),
+}
+
 // ---------------------------------------------------------------------------
 // Embedded static assets
 // ---------------------------------------------------------------------------
@@ -59,7 +65,7 @@ struct Assets;
 /// State shared across all axum handlers.
 pub struct AppState {
     /// Broadcast channel: every connected WS client subscribes here.
-    broadcast_tx: broadcast::Sender<BroadcastFrame>,
+    broadcast_tx: broadcast::Sender<Broadcast>,
     latest_frame: RwLock<Option<BroadcastFrame>>,
     /// Packet ring buffer for on-demand detail retrieval.
     pub packet_store: RwLock<PacketStore>,
@@ -109,6 +115,16 @@ pub struct WebServerAuthConfig {
 pub struct WebHandle {
     /// Send capture events into the web server.
     pub event_tx: mpsc::Sender<CaptureEvent>,
+    drained: crossbeam_channel::Receiver<()>,
+}
+
+impl WebHandle {
+    /// Give connected clients a bounded chance to receive the last alert frame.
+    /// Called only after capture and file output have finished.
+    pub fn finish(self) {
+        drop(self.event_tx);
+        let _ = self.drained.recv_timeout(Duration::from_millis(100));
+    }
 }
 
 /// Start the web server in a background tokio runtime.
@@ -139,7 +155,8 @@ pub fn start(config: WebServerConfig) -> Result<WebHandle, std::io::Error> {
     };
 
     let (event_tx, event_rx) = mpsc::channel::<CaptureEvent>(4096);
-    let (broadcast_tx, _) = broadcast::channel::<BroadcastFrame>(16);
+    let (broadcast_tx, _) = broadcast::channel(16);
+    let (drain_tx, drained) = crossbeam_channel::bounded(0);
 
     let bind_addr = format!("{}:{}", bind, port);
     let listener = std::net::TcpListener::bind(&bind_addr)?;
@@ -184,7 +201,13 @@ pub fn start(config: WebServerConfig) -> Result<WebHandle, std::io::Error> {
             rt.block_on(async move {
                 // Spawn the ingest task (reads from event_rx, broadcasts to clients)
                 let ingest_state = state_clone.clone();
-                tokio::spawn(ingest_task(event_rx, ingest_state));
+                tokio::spawn(async move {
+                    ingest_task(event_rx, ingest_state.clone()).await;
+                    // Each subscriber reads this marker after its preceding sends.
+                    // Dropping the last sender wakes finish(), including when no
+                    // clients are connected or a connection has gone away.
+                    let _ = ingest_state.broadcast_tx.send(Broadcast::Drained(drain_tx));
+                });
 
                 // Build the router
                 let app = Router::new()
@@ -238,7 +261,7 @@ pub fn start(config: WebServerConfig) -> Result<WebHandle, std::io::Error> {
         })
         .map_err(std::io::Error::other)?;
 
-    Ok(WebHandle { event_tx })
+    Ok(WebHandle { event_tx, drained })
 }
 
 // ---------------------------------------------------------------------------
@@ -296,7 +319,7 @@ async fn broadcast_frame(state: &Arc<AppState>, frame_seq: u64, frame: Frame) {
                 let mut latest = state.latest_frame.write().await;
                 *latest = Some(frame.clone());
             }
-            let _ = state.broadcast_tx.send(frame);
+            let _ = state.broadcast_tx.send(Broadcast::Frame(frame));
         }
         Err(err) => {
             tracing::warn!(error = %err, "failed to serialize websocket frame");
@@ -307,10 +330,10 @@ async fn broadcast_frame(state: &Arc<AppState>, frame_seq: u64, frame: Frame) {
 async fn broadcast_message(state: &Arc<AppState>, msg: WsServerMsg) {
     match serde_json::to_string(&msg) {
         Ok(json) => {
-            let _ = state.broadcast_tx.send(BroadcastFrame {
+            let _ = state.broadcast_tx.send(Broadcast::Frame(BroadcastFrame {
                 frame_seq: None,
                 json: Arc::<str>::from(json),
-            });
+            }));
         }
         Err(err) => {
             tracing::warn!(error = %err, "failed to serialize websocket message");
@@ -510,7 +533,11 @@ async fn handle_ws(mut socket: WebSocket, state: Arc<AppState>) {
             // Forward broadcasts to this client
             result = broadcast_rx.recv() => {
                 match result {
-                    Ok(msg) => {
+                    Ok(Broadcast::Drained(done)) => {
+                        drop(done);
+                        break;
+                    }
+                    Ok(Broadcast::Frame(msg)) => {
                         if should_skip_frame(msg.frame_seq, last_sent_frame_seq) {
                             continue;
                         }
@@ -525,8 +552,9 @@ async fn handle_ws(mut socket: WebSocket, state: Arc<AppState>) {
                     }
                     Err(broadcast::error::RecvError::Lagged(n)) => {
                         tracing::debug!("ws client lagged, skipped {} messages", n);
-                        // Drop buffered backlog and resume from newest broadcast position.
-                        broadcast_rx = state.broadcast_tx.subscribe();
+                        // Retain the old subscription through resync so shutdown
+                        // cannot release its drain marker before the send finishes.
+                        let _previous_rx = std::mem::replace(&mut broadcast_rx, state.broadcast_tx.subscribe());
                         // Resync by sending the newest merged frame instead of replaying history.
                         if let Some(frame) = { state.latest_frame.read().await.clone() } {
                             if !should_send_resync(frame.frame_seq, last_sent_frame_seq) {
@@ -706,7 +734,7 @@ mod tests {
     use tower::util::ServiceExt;
 
     fn test_state(auth: Option<BasicAuthCredentials>) -> Arc<AppState> {
-        let (broadcast_tx, _) = broadcast::channel::<BroadcastFrame>(16);
+        let (broadcast_tx, _) = broadcast::channel(16);
         Arc::new(AppState {
             broadcast_tx,
             latest_frame: RwLock::new(None),
@@ -762,12 +790,13 @@ mod tests {
             mbps: 0.0,
             pps: 0.0,
             active_flows: 0,
-            dispatch_drops: 0,
-            dispatch_drops_total: 0,
-            kernel_drops: 0,
-            kernel_drops_total: 0,
-            kernel_if_drops: 0,
-            kernel_if_drops_total: 0,
+            alerts_total: Some(1),
+            dispatch_drops: None,
+            dispatch_drops_total: None,
+            kernel_drops: None,
+            kernel_drops_total: None,
+            kernel_if_drops: None,
+            kernel_if_drops_total: None,
             top_flows: Vec::new(),
         }
     }
@@ -1282,6 +1311,21 @@ mod tests {
         let resync_json: serde_json::Value = serde_json::from_str(&resync_text).expect("parse");
         assert_eq!(resync_json["type"], "frame");
         assert_eq!(resync_json["frame_seq"], 2);
+        assert_eq!(resync_json["tick"]["alerts_total"], 1);
+        assert_eq!(resync_json["alerts"], serde_json::json!([]));
+        for field in [
+            "dispatch_drops",
+            "dispatch_drops_total",
+            "kernel_drops",
+            "kernel_drops_total",
+            "kernel_if_drops",
+            "kernel_if_drops_total",
+        ] {
+            assert_eq!(
+                resync_json["tick"].get(field),
+                Some(&serde_json::Value::Null)
+            );
+        }
 
         let frame3 = Frame {
             frame_seq: 3,

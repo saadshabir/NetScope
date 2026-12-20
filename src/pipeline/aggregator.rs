@@ -21,10 +21,10 @@ use super::{KernelPcapStats, PipelineStats};
 
 #[derive(Debug, Clone, Copy, Default)]
 struct KernelTickStats {
-    drops: u64,
-    drops_total: u64,
-    if_drops: u64,
-    if_drops_total: u64,
+    drops: Option<u64>,
+    drops_total: Option<u64>,
+    if_drops: Option<u64>,
+    if_drops_total: Option<u64>,
 }
 
 fn kernel_tick_stats(
@@ -47,10 +47,10 @@ fn kernel_tick_stats(
     };
 
     KernelTickStats {
-        drops,
-        drops_total: dropped_total,
-        if_drops,
-        if_drops_total: if_dropped_total,
+        drops: Some(drops),
+        drops_total: Some(dropped_total),
+        if_drops: Some(if_drops),
+        if_drops_total: Some(if_dropped_total),
     }
 }
 
@@ -67,10 +67,10 @@ pub struct AggregatedTick {
     pub top_flows: Vec<(FlowDelta, FlowSnapshot)>,
     pub dispatch_drops: u64,
     pub dispatch_drops_total: u64,
-    pub kernel_drops: u64,
-    pub kernel_drops_total: u64,
-    pub kernel_if_drops: u64,
-    pub kernel_if_drops_total: u64,
+    pub kernel_drops: Option<u64>,
+    pub kernel_drops_total: Option<u64>,
+    pub kernel_if_drops: Option<u64>,
+    pub kernel_if_drops_total: Option<u64>,
 }
 
 /// Shared state the main thread can read for CLI stats / final snapshot.
@@ -203,9 +203,9 @@ pub fn run(rx: Receiver<WorkerEvent>, handle: AggregatorHandle, config: Aggregat
             merged.bytes,
             merged.packets,
             merged.active_flows,
-            merged.dispatch_drops,
-            merged.kernel_drops,
-            merged.kernel_if_drops,
+            Some(merged.dispatch_drops_total),
+            merged.kernel_drops_total,
+            merged.kernel_if_drops_total,
         );
         #[cfg(feature = "dashboard")]
         if let Some(tx) = &web_event_tx {
@@ -444,8 +444,9 @@ fn aggregated_to_stats_tick(agg: &AggregatedTick, web_top_n: usize, frame_seq: u
         mbps: agg.mbps,
         pps: agg.pps,
         active_flows: agg.active_flows,
-        dispatch_drops: agg.dispatch_drops,
-        dispatch_drops_total: agg.dispatch_drops_total,
+        alerts_total: None,
+        dispatch_drops: Some(agg.dispatch_drops),
+        dispatch_drops_total: Some(agg.dispatch_drops_total),
         kernel_drops: agg.kernel_drops,
         kernel_drops_total: agg.kernel_drops_total,
         kernel_if_drops: agg.kernel_if_drops,
@@ -469,6 +470,20 @@ mod tests {
     use crate::pipeline::KernelPcapStats;
     use crate::pipeline::worker::{ShardShutdown, WorkerRunStats};
     use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn kernel_drops_require_a_sample() {
+        let stats = KernelPcapStats::default();
+        let mut prev = None;
+        let tick = kernel_tick_stats(&stats, &mut prev);
+        assert_eq!((tick.drops, tick.if_drops_total), (None, None));
+        stats.update_totals(0, 0);
+        let tick = kernel_tick_stats(&stats, &mut prev);
+        assert_eq!((tick.drops_total, tick.if_drops), (Some(0), Some(0)));
+        stats.update_totals(3, 7);
+        let tick = kernel_tick_stats(&stats, &mut prev);
+        assert_eq!((tick.drops, tick.if_drops), (Some(3), Some(7)));
+    }
 
     fn test_snapshot(seed: u16) -> FlowSnapshot {
         FlowSnapshot {
