@@ -215,16 +215,16 @@ pub(super) fn run_capture_pipeline(
             {
                 if let Some(tick) = pipe.aggregator.take_tick() {
                     println!(
-                        "[stats] {:.2} Mbps | {:.0} pps | {} flows | drops={} (total={}) | kdrop={} (total={}) ifdrop={} (total={})",
+                        "[stats] {:.2} Mbps | {:.0} pps | {} flows | dispatch_drops={} (total={}) | kdrop={} (total={}) ifdrop={} (total={})",
                         tick.mbps,
                         tick.pps,
                         tick.active_flows,
                         tick.dispatch_drops,
                         tick.dispatch_drops_total,
-                        tick.kernel_drops,
-                        tick.kernel_drops_total,
-                        tick.kernel_if_drops,
-                        tick.kernel_if_drops_total
+                        super::drop_count(tick.kernel_drops),
+                        super::drop_count(tick.kernel_drops_total),
+                        super::drop_count(tick.kernel_if_drops),
+                        super::drop_count(tick.kernel_if_drops_total)
                     );
                     if config.stats.top_flows > 0 {
                         let elapsed = (tick.interval_ms as f64 / 1000.0).max(0.001);

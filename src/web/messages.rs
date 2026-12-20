@@ -71,12 +71,15 @@ pub struct StatsTick {
     pub mbps: f64,
     pub pps: f64,
     pub active_flows: usize,
-    pub dispatch_drops: u64,
-    pub dispatch_drops_total: u64,
-    pub kernel_drops: u64,
-    pub kernel_drops_total: u64,
-    pub kernel_if_drops: u64,
-    pub kernel_if_drops_total: u64,
+    /// Capture-wide count, or null when no detector is enabled.
+    pub alerts_total: Option<u64>,
+    /// Drop counts are null when the corresponding source is unavailable.
+    pub dispatch_drops: Option<u64>,
+    pub dispatch_drops_total: Option<u64>,
+    pub kernel_drops: Option<u64>,
+    pub kernel_drops_total: Option<u64>,
+    pub kernel_if_drops: Option<u64>,
+    pub kernel_if_drops_total: Option<u64>,
     pub top_flows: Vec<FlowInfo>,
 }
 
