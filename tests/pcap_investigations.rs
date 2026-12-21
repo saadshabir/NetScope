@@ -221,8 +221,15 @@ fn assert_accounting(name: &str, run: &RunOutput, pipeline: bool) {
         assert_eq!(failures, 0, "offline fixture workers must not fail");
         assert_eq!(run.summary["worker_count"].as_u64(), Some(2));
     } else {
-        assert!(run.summary["dispatched_frames"].is_null());
-        assert!(run.summary["dispatch_drops"].is_null());
+        for key in [
+            "worker_count",
+            "dispatched_frames",
+            "dispatch_drops",
+            "worker_processed_frames",
+            "worker_failures",
+        ] {
+            assert_eq!(run.summary.get(key), Some(&Value::Null), "{key}");
+        }
     }
 }
 
@@ -290,28 +297,11 @@ fn run_summary_reports_anomaly_evidence_discards() {
     );
 }
 
-fn flow_facts(flows: &[Value]) -> Vec<String> {
-    let mut facts: Vec<String> = flows
-        .iter()
-        .map(|flow| {
-            serde_json::json!({
-                "protocol": flow["protocol"],
-                "endpoint_a": flow["endpoint_a"],
-                "endpoint_b": flow["endpoint_b"],
-                "packets_a_to_b": flow["packets_a_to_b"],
-                "packets_b_to_a": flow["packets_b_to_a"],
-                "bytes_a_to_b": flow["bytes_a_to_b"],
-                "bytes_b_to_a": flow["bytes_b_to_a"],
-                "packets_total": flow["packets_total"],
-                "bytes_total": flow["bytes_total"],
-                "dns": flow["dns"],
-                "tls_sni": flow["tls_sni"],
-            })
-            .to_string()
-        })
-        .collect();
-    facts.sort();
-    facts
+// Equal-byte flows can arrive from different shards in either order.
+fn sorted_flows(flows: &[Value]) -> Vec<String> {
+    let mut records: Vec<_> = flows.iter().map(Value::to_string).collect();
+    records.sort();
+    records
 }
 
 fn assert_alert_count(run: &RunOutput, kind: &str, count: usize) {
@@ -329,8 +319,8 @@ fn normal_and_protocol_edge_fixtures_reconcile_and_match_across_modes() {
     assert_alert_count(&normal_pipeline, "port_scan", 0);
     assert_eq!(normal_inline.flows.len(), 2);
     assert_eq!(
-        flow_facts(&normal_inline.flows),
-        flow_facts(&normal_pipeline.flows)
+        sorted_flows(&normal_inline.flows),
+        sorted_flows(&normal_pipeline.flows)
     );
     let tcp = normal_inline
         .flows
@@ -369,8 +359,8 @@ fn normal_and_protocol_edge_fixtures_reconcile_and_match_across_modes() {
     assert_accounting("protocol-edges.pcap", &edges_inline, false);
     assert_accounting("protocol-edges.pcap", &edges_pipeline, true);
     assert_eq!(
-        flow_facts(&edges_inline.flows),
-        flow_facts(&edges_pipeline.flows)
+        sorted_flows(&edges_inline.flows),
+        sorted_flows(&edges_pipeline.flows)
     );
     assert!(edges_inline.stdout.contains("IPv6:"));
     assert!(edges_inline.stdout.contains("VLAN:100/200"));
@@ -391,7 +381,7 @@ fn linux_sll2_fixture_reconciles_and_preserves_bidirectional_flows_across_modes(
     assert_accounting("linux-sll2.pcap", &inline, false);
     assert_accounting("linux-sll2.pcap", &pipeline, true);
     assert_eq!(inline.flows.len(), 3);
-    assert_eq!(flow_facts(&inline.flows), flow_facts(&pipeline.flows));
+    assert_eq!(sorted_flows(&inline.flows), sorted_flows(&pipeline.flows));
     for flow in &inline.flows {
         assert_eq!(flow["packets_a_to_b"], 1);
         assert_eq!(flow["packets_b_to_a"], 1);
@@ -443,6 +433,16 @@ fn anomaly_fixtures_emit_versioned_inline_alerts_and_reject_pipeline_mode() {
     assert_eq!(flood_inline.alerts[0]["window_secs"], 5.0);
     assert_eq!(flood_inline.alerts[0]["thresholds"]["syn_count"], 8);
     assert_eq!(flood_inline.alerts[0]["observed"]["unique_sources"], 8);
+
+    // With detection disabled, both captures must still reach the same flows.
+    for (name, inline) in [
+        ("port-scan.pcap", scan_inline),
+        ("syn-flood.pcap", flood_inline),
+    ] {
+        let pipeline = run_fixture_with_options(name, true, false, true);
+        assert_accounting(name, &pipeline, true);
+        assert_eq!(sorted_flows(&inline.flows), sorted_flows(&pipeline.flows));
+    }
 }
 
 #[test]

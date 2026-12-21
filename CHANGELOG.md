@@ -34,8 +34,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
-- Quiet mode suppresses packet details, hex dumps and individual parse errors even at high verbosity. Inline `--no-hex-dump` keeps verbose fields without frame bytes. Run summaries reflect actual terminal settings, including summary-only pipeline runs.
+- Dashboard cards wrap and panels stack on narrow screens. Wide tables scroll independently. Keyboard users can select packet rows with the arrow keys and open details with Enter or Space. Focus stays visible below the table header as samples arrive or leave the list.
+- Reconnecting clears stale packet samples and details together with the sampling rate update. A paused dashboard waits until resume to switch views.
+- The dashboard labels throughput in Mbps and shows the configured packet sampling rate from the new WebSocket `hello.sample_rate` field. Top Flows labels canonical endpoints A and B, while packet samples retain source and destination.
+- Dashboard alert totals cover the entire capture, including events before connection. Recent Alerts lists received events separately. Disabled detection and unavailable drop counters are distinct from measured zeros. WebSocket drop fields can be null, periodic stats report unavailable counts, and Prometheus omits unavailable series.
+- Offline DNS expiry follows the latest timestamp seen in reader order across workers. Replies remain eligible at exactly five seconds, and latency uses the packet timestamps.
+- Full flow tables reclaim idle entries before evicting active flows. Pipeline summaries use the cumulative dispatch-drop count after workers drain, independently of interval reports.
 
+- Quiet mode suppresses packet details, hex dumps and individual parse errors even at high verbosity. Inline `--no-hex-dump` keeps verbose fields without frame bytes. Run summaries reflect actual terminal settings, including summary-only pipeline runs.
 - Documentation now states flow-export retention, output overwrite/append behavior, working-directory path resolution, worker-option precedence, summary availability on failures, and the offline pipeline's wall-clock expiry limitation.
 - Malformed TCP/UDP transport headers retain partial link/network decoding and are counted as malformed instead of fully successful packets.
 - Avoid duplicate DNS parsing when building web packet summaries + details.

@@ -18,6 +18,7 @@ pub enum WsServerMsg {
     Hello {
         version: String,
         tick_ms: u64,
+        sample_rate: u64,
     },
 
     /// A merged per-tick frame containing stats and batched live events.
@@ -84,6 +85,7 @@ pub struct StatsTick {
 }
 
 #[derive(Debug, Clone, Serialize)]
+/// Legacy src/dst fields identify canonical endpoints A/B, independent of packet direction.
 pub struct FlowInfo {
     pub protocol: String,
     pub src_ip: IpAddr,

@@ -34,7 +34,9 @@ body {
   background: var(--bg);
   color: var(--text);
   line-height: 1.5;
-  overflow-x: hidden;
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
 }
 
 /* ------------------------------------------------------------------ */
@@ -72,7 +74,7 @@ header .status {
   color: var(--text-dim);
   font-size: 0.75rem;
   font-family: var(--mono);
-  white-space: nowrap;
+  overflow-wrap: anywhere;
 }
 
 .controls {
@@ -125,7 +127,10 @@ header .status {
 }
 
 @media (max-width: 900px) {
+  body { height: auto; }
+
   header {
+    flex-direction: column;
     align-items: flex-start;
     gap: 0.75rem;
   }
@@ -150,11 +155,21 @@ header .status {
 
 .main {
   display: grid;
-  grid-template-columns: 1fr 1fr;
-  grid-template-rows: auto 1fr 1fr;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-rows: auto repeat(2, minmax(16rem, 1fr));
   gap: 1px;
   background: var(--border);
-  height: calc(100vh - 48px);
+  flex: 1;
+  min-height: 0;
+}
+
+@media (max-width: 900px) {
+  .main {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto;
+    grid-auto-rows: clamp(18rem, 42vh, 28rem);
+    flex: none;
+  }
 }
 
 /* Cards row */
@@ -166,9 +181,11 @@ header .status {
   background: var(--border);
 }
 .card {
-  flex: 1;
+  flex: 1 1 11rem;
+  min-width: 0;
+  overflow-wrap: anywhere;
   background: var(--surface);
-  padding: 0.75rem 1rem;
+  padding: 0.75rem 0.5rem;
   text-align: center;
 }
 .card .label { font-size: 0.75rem; color: var(--text-dim); text-transform: uppercase; letter-spacing: 0.05em; }
@@ -231,6 +248,12 @@ tbody td {
   white-space: nowrap;
 }
 tbody tr:hover { background: var(--surface2); }
+.panel-body:focus-visible, .tab:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+#packetsBody tr { cursor: pointer; }
+#packetsBody tr:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 tbody tr.selected { background: #1f3a5f; }
 
 /* Packet detail */
@@ -247,7 +270,7 @@ tbody tr.selected { background: #1f3a5f; }
 .detail-pane h3:first-child { margin-top: 0; }
 .detail-pane .field { display: flex; gap: 0.5rem; padding: 0.1rem 0; }
 .detail-pane .field .fname { color: var(--text-dim); min-width: 140px; }
-.detail-pane .field .fval  { color: var(--text); }
+.detail-pane .field .fval { overflow-wrap: anywhere; }
 .hex-dump {
   background: var(--bg);
   border: 1px solid var(--border);
@@ -329,7 +352,7 @@ tbody tr.selected { background: #1f3a5f; }
   <!-- Stats cards -->
   <div class="cards">
     <div class="card">
-      <div class="label">Throughput</div>
+      <div class="label">Throughput <span style="text-transform:none">(Mbps)</span></div>
       <div class="value accent" id="cardMbps">--</div>
     </div>
     <div class="card">
@@ -358,27 +381,17 @@ tbody tr.selected { background: #1f3a5f; }
     </div>
   </div>
 
-  <!-- Chart panel (top-left) -->
-  <div class="panel">
-    <div class="panel-header">Throughput &amp; Packet Rate</div>
-    <div class="panel-body" style="padding:0">
-      <div class="chart-container">
-        <canvas id="chartCanvas"></canvas>
-      </div>
-    </div>
-  </div>
-
-  <!-- Top flows (top-right) -->
+  <!-- Top flows (top-left) -->
   <div class="panel">
     <div class="panel-header">Top Flows</div>
-    <div class="panel-body" style="padding:0">
+    <div class="panel-body" style="padding:0" tabindex="0" role="region" aria-label="Top Flows">
       <table>
         <thead>
           <tr>
             <th>#</th>
             <th>Protocol</th>
-            <th>Source</th>
-            <th>Destination</th>
+            <th>Endpoint A</th>
+            <th>Endpoint B</th>
             <th>Rate</th>
             <th>Total</th>
             <th>Details</th>
@@ -390,10 +403,20 @@ tbody tr.selected { background: #1f3a5f; }
     </div>
   </div>
 
+  <!-- Chart panel (top-right) -->
+  <div class="panel">
+    <div class="panel-header">Throughput &amp; Packet Rate</div>
+    <div class="panel-body" style="padding:0">
+      <div class="chart-container">
+        <canvas id="chartCanvas"></canvas>
+      </div>
+    </div>
+  </div>
+
   <!-- Packet list (bottom-left) -->
   <div class="panel">
-    <div class="panel-header">Packets</div>
-    <div class="panel-body" style="padding:0">
+    <div class="panel-header">Packet samples <span id="sampleRate"></span></div>
+    <div class="panel-body" style="padding:0" tabindex="0" role="region" aria-label="Packet samples. Use up and down arrows to navigate and Enter to inspect.">
       <table>
         <thead>
           <tr>
@@ -418,11 +441,11 @@ tbody tr.selected { background: #1f3a5f; }
       <button class="tab active" data-tab="detail" onclick="switchTab('detail',this)">Packet Detail</button>
       <button class="tab" data-tab="alerts" onclick="switchTab('alerts',this)">Recent Alerts</button>
     </div>
-    <div class="panel-body" id="tabDetail">
+    <div class="panel-body" id="tabDetail" tabindex="0" role="region" aria-label="Packet detail">
       <div class="empty-state" id="detailEmpty">Select a packet to inspect</div>
       <div class="detail-pane" id="detailContent" style="display:none"></div>
     </div>
-    <div class="panel-body" id="tabAlerts" style="display:none">
+    <div class="panel-body" id="tabAlerts" tabindex="0" role="region" aria-label="Recent alerts" style="display:none">
       <table>
         <thead><tr><th>Time</th><th>Kind</th><th>Description</th></tr></thead>
         <tbody id="alertsBody"></tbody>
@@ -474,6 +497,7 @@ let lastPerfOverlayText = '';
 let latestStatsTick = null;
 let statsDirty = false;
 let pendingPackets = [];
+let pendingPacketHello = null;
 let pendingAlerts = [];
 let resetAlertsPending = false;
 let rafScheduled = false;
@@ -503,9 +527,6 @@ function resetLiveStreamTracking() {
   droppedFrames = 0;
   lastFlowTableSignature = '';
   lastFlowTableUpdateAtMs = 0;
-  selectedPacketRow = null;
-  recentPacketIds.clear();
-  recentPacketQueue.length = 0;
 }
 
 function loadUpdateIntervalMs() {
@@ -616,6 +637,9 @@ function connect() {
     switch (msg.type) {
       case 'hello':
         resetLiveStreamTracking();
+        // Packet IDs can be reused even when the new capture has the same rate.
+        pendingPacketHello = msg;
+        if (!dashboardPaused) resetPacketView();
         if (ui.statusText) {
           ui.statusText.textContent = `Connected (v${msg.version})`;
         }
@@ -740,6 +764,7 @@ function renderFrame(frameNow) {
   const renderTsMs = Date.now();
 
   if (resetAlertsPending) resetAlertView();
+  if (pendingPacketHello) resetPacketView();
   if (statsDirty && latestStatsTick) {
     renderStatsTick(latestStatsTick, renderTsMs);
     statsDirty = false;
@@ -959,6 +984,43 @@ function updateFlowTable(flows, renderTsMs) {
 // ======================================================================
 // Packet list
 // ======================================================================
+function clearPacketSelection() {
+  selectedPacketId = null;
+  selectedPacketRow = null;
+  ui.detailEmpty.textContent = 'Select a packet to inspect';
+  ui.detailEmpty.style.display = '';
+  ui.detailContent.style.display = 'none';
+  ui.detailContent.replaceChildren();
+}
+
+function resetPacketView() {
+  const rate = pendingPacketHello.sample_rate;
+  pendingPacketHello = null;
+  if (ui.packetsBody.contains(document.activeElement)) {
+    ui.packetPanel.focus({ preventScroll: true });
+  }
+  ui.packetsBody.replaceChildren();
+  recentPacketIds.clear();
+  recentPacketQueue.length = 0;
+  clearPacketSelection();
+  ui.sampleRate.textContent = rate === 0 ? '(disabled)' : rate ? `(1 in ${rate.toLocaleString()})` : '';
+  ui.packetsEmpty.textContent = rate === 0 ? 'Packet sampling is disabled' : 'Waiting for packets...';
+  ui.packetsEmpty.style.display = '';
+}
+
+function revealPacketRow(row) {
+  // Only scroll the packet panel. The sticky header obscures its first line.
+  const panel = ui.packetPanel;
+  const bounds = row.getBoundingClientRect();
+  const top = ui.packetHeader.getBoundingClientRect().bottom;
+  const bottom = panel.getBoundingClientRect().top + panel.clientHeight;
+  if (bounds.top < top) {
+    panel.scrollTop += Math.floor(bounds.top - top);
+  } else if (bounds.bottom > bottom) {
+    panel.scrollTop += Math.ceil(bounds.bottom - bottom);
+  }
+}
+
 function appendPacketRow(pkt) {
   if (typeof pkt.id === 'number') {
     if (recentPacketIds.has(pkt.id)) {
@@ -977,6 +1039,7 @@ function appendPacketRow(pkt) {
 
   const tr = document.createElement('tr');
   tr.dataset.id = pkt.id;
+  tr.tabIndex = -1;
   tr.onclick = () => selectPacket(pkt.id, tr);
 
   const time = formatTimestamp(pkt.ts);
@@ -1005,15 +1068,7 @@ function appendPacketRow(pkt) {
       }
     }
     if (removed && Number(removed.dataset.id) === selectedPacketId) {
-      selectedPacketId = null;
-      selectedPacketRow = null;
-      if (ui.detailEmpty) {
-        ui.detailEmpty.textContent = 'Select a packet to inspect';
-        ui.detailEmpty.style.display = '';
-      }
-      if (ui.detailContent) {
-        ui.detailContent.style.display = 'none';
-      }
+      clearPacketSelection();
     }
     tbody.removeChild(removed);
   }
@@ -1026,9 +1081,18 @@ function flushPendingPackets() {
   }
   const batch = pendingPackets;
   pendingPackets = [];
+  const focused = document.activeElement;
+  const hadRowFocus = ui.packetsBody.contains(focused);
   const start = Math.max(0, batch.length - MAX_PACKET_BATCH);
   for (let i = start; i < batch.length; i++) {
     appendPacketRow(batch[i]);
+  }
+
+  // Restore focus once per batch, after all evictions have finished.
+  if (hadRowFocus) {
+    const row = focused.isConnected ? focused : ui.packetsBody.lastElementChild;
+    if (row !== focused) row.focus({ preventScroll: true });
+    revealPacketRow(row);
   }
 
   while (recentPacketQueue.length > MAX_PACKETS * 2) {
@@ -1043,6 +1107,8 @@ function flushPendingPackets() {
 }
 
 function selectPacket(id, tr) {
+  // Frozen rows belong to the previous connection until the next render.
+  if (pendingPacketHello) return;
   if (selectedPacketRow) {
     selectedPacketRow.classList.remove('selected');
   }
@@ -1342,7 +1408,28 @@ function cacheUiElements() {
   ui.flowsBody = document.getElementById('flowsBody');
   ui.flowsEmpty = document.getElementById('flowsEmpty');
 
+  ui.sampleRate = document.getElementById('sampleRate');
   ui.packetsBody = document.getElementById('packetsBody');
+  ui.packetPanel = ui.packetsBody.closest('.panel-body');
+  ui.packetHeader = ui.packetPanel.querySelector('th');
+  // Keep one tab stop even when hundreds of samples are visible.
+  ui.packetPanel.addEventListener('keydown', event => {
+    const row = event.target.closest('tr');
+    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      event.preventDefault();
+      const next = event.key === 'ArrowDown' ? row?.nextElementSibling : row?.previousElementSibling;
+      const target = next || row || ui.packetsBody.firstElementChild;
+      if (target) {
+        target.focus();
+        revealPacketRow(target);
+      }
+    } else if (row && (event.key === 'Enter' || event.key === ' ')) {
+      event.preventDefault();
+      if (pendingPacketHello) return;
+      row.click();
+      ui.tabDetail.focus();
+    }
+  });
   ui.packetsEmpty = document.getElementById('packetsEmpty');
 
   ui.detailEmpty = document.getElementById('detailEmpty');
