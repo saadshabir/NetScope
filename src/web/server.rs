@@ -71,6 +71,7 @@ pub struct AppState {
     pub packet_store: RwLock<PacketStore>,
     /// Tick interval so we can tell the client in the hello message.
     pub tick_ms: u64,
+    pub sample_rate: u64,
     /// Optional HTTP Basic auth credentials.
     basic_auth: Option<BasicAuthCredentials>,
     origin_policy: crate::web::origin::DashboardPolicy,
@@ -94,6 +95,7 @@ pub struct WebServerConfig {
     pub bind: String,
     pub port: u16,
     pub tick_ms: u64,
+    pub sample_rate: u64,
     pub packet_buffer: usize,
     pub tls: Option<WebServerTlsConfig>,
     pub auth: Option<WebServerAuthConfig>,
@@ -136,6 +138,7 @@ pub fn start(config: WebServerConfig) -> Result<WebHandle, std::io::Error> {
         bind,
         port,
         tick_ms,
+        sample_rate,
         packet_buffer,
         tls,
         auth,
@@ -173,6 +176,7 @@ pub fn start(config: WebServerConfig) -> Result<WebHandle, std::io::Error> {
         latest_frame: RwLock::new(None),
         packet_store: RwLock::new(PacketStore::new(packet_buffer)),
         tick_ms,
+        sample_rate,
         origin_policy: crate::web::origin::DashboardPolicy::new(
             &bind,
             listener.local_addr()?.port(),
@@ -499,6 +503,7 @@ async fn handle_ws(mut socket: WebSocket, state: Arc<AppState>) {
     let hello = WsServerMsg::Hello {
         version: env!("CARGO_PKG_VERSION").to_string(),
         tick_ms: state.tick_ms,
+        sample_rate: state.sample_rate,
     };
     if let Ok(json) = serde_json::to_string(&hello)
         && send_ws(&mut socket, Message::Text(json.into()))
@@ -740,6 +745,7 @@ mod tests {
             latest_frame: RwLock::new(None),
             packet_store: RwLock::new(PacketStore::new(8)),
             tick_ms: 1000,
+            sample_rate: 1,
             basic_auth: auth,
             origin_policy: crate::web::origin::DashboardPolicy::new("127.0.0.1", 8080, false, &[])
                 .unwrap(),

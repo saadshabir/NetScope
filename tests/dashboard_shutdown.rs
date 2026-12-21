@@ -43,7 +43,9 @@ fn final_partial_interval_publishes_the_alert_and_capture_total_before_exit() {
             .expect("dashboard closed before sending the frame");
         serde_json::from_str::<serde_json::Value>(message.to_text().unwrap()).unwrap()
     };
-    assert_eq!(read()["type"], "hello");
+    let hello = read();
+    assert_eq!(hello["type"], "hello");
+    assert_eq!(hello["sample_rate"], 1);
 
     // The first SYN triggers a regular tick. The remaining SYNs trigger
     // one alert and EOF before another one-second tick is due.

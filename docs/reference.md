@@ -43,13 +43,15 @@ Flow JSON is an array of records with `protocol`, `endpoint_a`/`endpoint_b` (`ip
 
 `tls_sni` holds the first visible TLS server name on the flow. The `dns` object contains `queries` admitted to tracking, `matched_responses`, and `unanswered_queries`. Unanswered includes tracked queries still pending at the time of the snapshot and those whose matching window elapsed. `tracking_limit_hits` counts query observations that could not be admitted because storage was full. `nxdomain` and `servfail` count matched replies with those codes. `response_latency_min_ms`, `response_latency_avg_ms`, and `response_latency_max_ms` summarize matched replies and are null until the first match. See [DNS matching and limits](design.md#decode-and-tracking-scope).
 
+For offline DNS matching, expiry uses the latest capture timestamp read through the current frame, including unrelated or malformed frames. A query is still eligible at exactly five seconds. Once the reader has advanced beyond that window, an out-of-order reply cannot revive it. Latency uses the original query and reply timestamps.
+
 Unavailable `dns` and `tls_sni` fields are null in JSON and blank in CSV. CSV appends `tls_sni` and the flattened `dns_` columns after the TCP fields. A pre-existing expired-flow CSV with the original header continues to receive rows in its original layout. NetScope rejects unrecognized headers before appending. Use a fresh expired-flow CSV path to record the new fields.
 
 Input PCAPs, the config file, TLS/auth files, and all outputs must have distinct file identities. Validation rejects output aliases through relative paths, symlinks, hard links, and the rotated PCAP filename namespace before opening writers.
 
 On Unix, outputs are opened with mode `0600` and existing outputs are restricted to the same mode. Writers reject symlinks, hard links, special files, and files owned by another user before truncating or appending. Rotated PCAP segments must be new files. Use output directories you control; parent directory symlinks are still resolved normally.
 
-`first_seen` and `last_seen` are Unix seconds from the earliest and latest capture timestamps; expired-record `ts` is the removal time in Unix seconds. Flow byte counts use original frame wire lengths, including headers, rather than captured payload sizes. `avg_bps` is bits per second over the observed flow duration and is zero for a zero-duration flow. `--flow-timeout-s 0` disables timeout removal, while `--max-flows 0` disables budget eviction. See [processing modes](design.md#processing-modes) for expiry timing.
+`first_seen` and `last_seen` are Unix seconds from the earliest and latest capture timestamps; expired-record `ts` is the removal time in Unix seconds. Flow byte counts use original frame wire lengths, including headers, rather than captured payload sizes. `avg_bps` is bits per second over the observed flow duration and is zero for a zero-duration flow. `--flow-timeout-s 0` disables timeout removal, while `--max-flows 0` disables budget eviction. When an insertion would exceed the flow budget, the tracker reclaims flows idle longer than the timeout before evicting an active flow. These removals count as timeouts. In pipeline mode each worker enforces its share of the budget. See [processing modes](design.md#processing-modes) for expiry timing.
 
 Alert JSONL schema version 1 includes `ts`, `kind`, optional source/target addresses and target port, `window_secs`, configured `thresholds`, observed counts, and a description. The threshold and observed objects use `syn_count`, `unique_sources`, `unique_ports`, and `unique_hosts`; fields that do not apply to that alert kind are null.
 
@@ -78,7 +80,7 @@ Read `--summary-json` for machine-readable accounting. Check both the process ex
 | `kernel_drops`, `interface_drops` | Separate libpcap drop counters; `null` for offline input or when unavailable. |
 | `output_errors` | Output open, write, flush, and export failures. |
 
-After workers drain, pipeline accounting reconciles `frames_read = dispatched_frames + dispatch_drops` and `dispatched_frames = worker_processed_frames + worker_failures`. A partial decode can increment `packets_parsed` and a malformed or unsupported counter. Offline queue pressure slows reading instead of causing dispatch drops.
+After workers drain, pipeline accounting reconciles `frames_read = dispatched_frames + dispatch_drops` and `dispatched_frames = worker_processed_frames + worker_failures`. A partial decode can increment `packets_parsed` and a malformed or unsupported counter. Offline replay waits for space in bounded worker queues. During live capture a full queue can cause a dispatch drop even if the frame was already recorded. Periodic dispatch counts cover one interval. The run summary reports the cumulative count after workers drain.
 
 When anomaly detection is enabled, the terminal summary reports total evidence discards for each detector. The `anomaly_saturation` fields give the breakdown.
 
@@ -112,6 +114,14 @@ curl -fsS http://127.0.0.1:8080/metrics
 Capture metrics update on dashboard ticks and can lag behind packet processing. The Top Flows table displays DNS correlation statistics and visible TLS SNI in its Details column. Use the final run summary for reconciled accounting and unavailable-counter semantics. HTTP Basic auth and TLS apply to every endpoint when enabled.
 
 `netscope_anomaly_evidence_discards_total` exposes the four run-summary counters with `detector` and `reason` labels. Each reason matches the corresponding `anomaly_saturation` field name.
+
+The throughput card reports megabits per second (Mbps). Top Flows combines both directions. Its Endpoint A and Endpoint B columns correspond to the existing WebSocket `src_ip`/`src_port` and `dst_ip`/`dst_port` fields in canonical order. Either endpoint can initiate the conversation. Packet samples show each packet’s actual source and destination.
+
+The WebSocket `hello` message includes `sample_rate` from `web.sample_rate`. A value of 1 selects every packet for sampling, 2 selects every second packet, and 0 disables sampling. The label shows the configured rate. The Update control changes the display refresh interval, and Pause freezes the display while capture continues.
+
+On narrow screens the panels stack with Top Flows first. Scroll each wide table independently. To inspect a packet with the keyboard, tab to Packet samples, use the up and down arrows to choose a row, then press Enter or Space. Focus moves to Packet Detail. If new samples push the focused row out of the list, focus moves to the oldest remaining row.
+
+Packet IDs can repeat between captures. On reconnect the dashboard clears the previous samples and packet detail when it displays the new sampling rate, even if the rate is unchanged. While paused, the old view stays visible until you resume. You cannot request details for those old rows from the new connection.
 
 `web.packet_buffer` counts retained samples. A detail request for an evicted sample receives a `packet_detail_expired` response with its packet ID.
 

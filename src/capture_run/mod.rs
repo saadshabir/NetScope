@@ -318,6 +318,7 @@ fn start_web_dashboard(
         bind: config.web.bind.clone(),
         port: config.web.port,
         tick_ms: config.web.tick_ms,
+        sample_rate: config.web.sample_rate,
         packet_buffer: config.web.packet_buffer,
         tls,
         auth,
