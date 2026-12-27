@@ -10,7 +10,6 @@ reconciliation against the deterministic input workload.
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import math
 import os
@@ -24,11 +23,19 @@ import subprocess
 import sys
 import threading
 import time
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, BinaryIO
 
-from run_offline import build_release, git_source_state, save_source_snapshot
+from run_offline import (
+    _cpu_model,
+    _memory_total_bytes,
+    build_release,
+    git_source_state,
+    parse_time_output as parse_resource_readings,
+    save_source_snapshot,
+    sha256_file,
+    utc_now,
+)
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -40,18 +47,6 @@ LIVE_FILTER = "ip and tcp dst port 443 and dst host 203.0.113.1"
 # inconclusive and retain each achieved rate in the report.
 MIN_ACHIEVED_RATE_FRACTION = 0.995
 IDENTIFIER_PACKET_LIMIT = 2**31
-
-
-def utc_now() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
-
-
-def sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as source:
-        while chunk := source.read(1024 * 1024):
-            digest.update(chunk)
-    return digest.hexdigest()
 
 
 def command_output(command: list[str], *, timeout: float = 5.0) -> str | None:
@@ -155,6 +150,43 @@ def verify_forwarding_disabled(receiver: str) -> dict[str, int]:
     return {name: 0 for name in paths}
 
 
+def process_group_options() -> dict[str, int]:
+    # Keep the controlling terminal for tty-bound sudo credentials where
+    # possible. Older Python lacks process_group and preexec_fn is unsafe
+    # while the capture reader thread is running.
+    if sys.version_info >= (3, 11):
+        return {"process_group": 0}
+    return {"start_new_session": True}
+
+
+def packet_command_prefix() -> list[str]:
+    uid = os.geteuid()
+    if uid == 0:
+        return []
+    if not Path("/usr/bin/setpriv").is_file():
+        raise RuntimeError("install util-linux with /usr/bin/setpriv for non-root live runs")
+    # Drop sudo's identity before GNU time, NetScope or tcpreplay opens
+    # any paths. Ambient CAP_NET_RAW survives the timer's exec of NetScope.
+    groups = ",".join(map(str, os.getgroups()))
+    prefix = [
+        "sudo", "-n", "/usr/bin/setpriv",
+        f"--reuid={uid}", f"--regid={os.getegid()}",
+        f"--groups={groups}" if groups else "--clear-groups",
+        "--bounding-set=-all,+net_raw",
+        "--inh-caps=-all,+net_raw",
+        "--ambient-caps=-all,+net_raw",
+        "--no-new-privs", "--",
+    ]
+    if shutil.which("sudo") is None or subprocess.run(
+        [*prefix, "/usr/bin/true"], stdin=subprocess.DEVNULL, check=False, **process_group_options()
+    ).returncode != 0:
+        raise RuntimeError(
+            "cannot run setpriv with CAP_NET_RAW as the current user; check sudo -v, "
+            "util-linux and the capability bounding set (tty-bound sudo requires Python 3.11+)"
+        )
+    return prefix
+
+
 def check_linux_environment(args: argparse.Namespace) -> list[str]:
     if platform.system() != "Linux":
         raise RuntimeError("the isolated veth live runner requires Linux; use the manual runbook on macOS")
@@ -163,19 +195,15 @@ def check_linux_environment(args: argparse.Namespace) -> list[str]:
         raise RuntimeError("missing required command(s): " + ", ".join(missing))
     if not Path("/usr/bin/time").is_file() or "gnu time" not in (command_output(["/usr/bin/time", "--version"]) or "").lower():
         raise RuntimeError("GNU /usr/bin/time is required for process CPU and peak RSS measurements")
-    if os.geteuid() != 0:
-        if shutil.which("sudo") is None or subprocess.run(["sudo", "-n", "true"], check=False).returncode != 0:
-            raise RuntimeError("run `sudo -v` once before this command; NetScope and tcpreplay need capture/send privileges")
-    for interface in (args.tx_interface, args.capture_interface):
-        state = interface_stats(interface)
+    tx_state = interface_stats(args.tx_interface)
+    rx_state = interface_stats(args.capture_interface)
+    for interface, state in ((args.tx_interface, tx_state), (args.capture_interface, rx_state)):
         if not state.get("available"):
             raise RuntimeError(f"interface {interface!r} is unavailable; run scripts/perf/live-veth.sh up first")
         if "UP" not in (state.get("flags") or []):
             raise RuntimeError(f"interface {interface!r} is down; run scripts/perf/live-veth.sh up first")
         if state.get("kind") != "veth":
             raise RuntimeError(f"interface {interface!r} is not a veth device; refusing a non-isolated capture")
-    tx_state = interface_stats(args.tx_interface)
-    rx_state = interface_stats(args.capture_interface)
     if (
         tx_state.get("ifindex") is None
         or tx_state.get("iflink") != rx_state.get("ifindex")
@@ -186,17 +214,10 @@ def check_linux_environment(args: argparse.Namespace) -> list[str]:
     if str(tx_state.get("address") or "").lower() != "02:00:00:00:00:02" or str(rx_state.get("address") or "").lower() != "02:00:00:00:00:01":
         raise RuntimeError("veth MAC addresses do not match the isolated pair created by live-veth.sh")
     verify_forwarding_disabled(args.capture_interface)
-    return ["sudo", "-n"] if os.geteuid() != 0 else []
+    return packet_command_prefix()
 
 
 def collect_environment(binary: Path, *, tx_interface: str, capture_interface: str) -> dict[str, Any]:
-    memory_total_bytes = None
-    try:
-        match = re.search(r"^MemTotal:\s+(\d+)\s+kB", Path("/proc/meminfo").read_text(), re.MULTILINE)
-        if match:
-            memory_total_bytes = int(match.group(1)) * 1024
-    except OSError:
-        pass
     try:
         load_start = list(os.getloadavg())
     except (AttributeError, OSError):
@@ -208,17 +229,9 @@ def collect_environment(binary: Path, *, tx_interface: str, capture_interface: s
         "system": platform.system(),
         "release": platform.release(),
         "machine_architecture": platform.machine(),
-        "cpu_model": next(
-            (
-                value.strip()
-                for line in Path("/proc/cpuinfo").read_text(errors="replace").splitlines()
-                if line.lower().startswith(("model name", "hardware"))
-                and (value := line.partition(":")[2].strip())
-            ),
-            platform.processor() or "unavailable",
-        ),
+        "cpu_model": _cpu_model() or "unavailable",
         "logical_cpu_count": os.cpu_count(),
-        "memory_total_bytes": memory_total_bytes,
+        "memory_total_bytes": _memory_total_bytes(),
         "python_version": sys.version.split()[0],
         "rustc_version": command_output(["rustc", "--version", "--verbose"]) or "unavailable",
         "cargo_version": command_output(["cargo", "--version"]) or "unavailable",
@@ -386,27 +399,8 @@ def parse_time_output(path: Path) -> dict[str, Any]:
     try:
         text = path.read_text(errors="replace")
     except OSError:
-        return {"user_cpu_seconds": None, "system_cpu_seconds": None, "peak_rss_bytes": None, "wall_seconds_reported_by_time": None}
-    user = re.search(r"User time \(seconds\):\s*([0-9.]+)", text)
-    system = re.search(r"System time \(seconds\):\s*([0-9.]+)", text)
-    rss = re.search(r"Maximum resident set size \(kbytes\):\s*(\d+)", text)
-    wall_match = re.search(r"Elapsed \(wall clock\) time .*?:\s*([0-9:.]+)", text)
-    wall = None
-    if wall_match:
-        parts = wall_match.group(1).split(":")
-        try:
-            wall = (int(parts[0]) * 3600 + int(parts[1]) * 60 + float(parts[2])) if len(parts) == 3 else (
-                int(parts[0]) * 60 + float(parts[1]) if len(parts) == 2 else float(parts[0])
-            )
-        except ValueError:
-            wall = None
-    return {
-        "user_cpu_seconds": float(user.group(1)) if user else None,
-        "system_cpu_seconds": float(system.group(1)) if system else None,
-        "peak_rss_bytes": int(rss.group(1)) * 1024 if rss else None,
-        "wall_seconds_reported_by_time": wall,
-        "raw": text,
-    }
+        return parse_resource_readings("", "linux-gnu-time-v")
+    return {**parse_resource_readings(text, "linux-gnu-time-v"), "raw": text}
 
 
 def tcpreplay_counts(text: str) -> dict[str, Any]:
@@ -881,7 +875,6 @@ def run_one(
     replay_process: subprocess.Popen[bytes] | None = None
     replay_reader: threading.Thread | None = None
     app_start = time.monotonic()
-    app_end: float | None = None
     replay_start: float | None = None
     replay_end: float | None = None
     replay_timeout = max(args.run_timeout, packet_count / target_rate * 4 + 10)
@@ -889,9 +882,10 @@ def run_one(
         app_process = subprocess.Popen(
             netscope_command,
             cwd=ROOT,
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
-            start_new_session=True,
+            **process_group_options(),
         )
         assert app_process.stdout is not None
         app_reader = threading.Thread(
@@ -908,9 +902,10 @@ def run_one(
         replay_process = subprocess.Popen(
             replay_command,
             cwd=ROOT,
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
-            start_new_session=True,
+            **process_group_options(),
         )
         assert replay_process.stdout is not None
         replay_reader = threading.Thread(
@@ -920,48 +915,29 @@ def run_one(
         )
         replay_reader.start()
         try:
-            record["tcpreplay_exit_code"] = replay_process.wait(timeout=replay_timeout)
+            replay_process.wait(timeout=replay_timeout)
         except subprocess.TimeoutExpired:
             record["tcpreplay_timed_out"] = True
             stop_process_group(replay_process)
-            record["tcpreplay_exit_code"] = replay_process.returncode
         replay_end = time.monotonic()
 
         try:
-            record["netscope_exit_code"] = app_process.wait(timeout=args.drain_seconds)
+            app_process.wait(timeout=args.drain_seconds)
         except subprocess.TimeoutExpired:
             record["netscope_interrupted_after_replay"] = True
-            stop_process_group(app_process)
-            record["netscope_exit_code"] = app_process.returncode
-        app_end = time.monotonic()
     except KeyboardInterrupt as interrupted:
         record["runner_interrupted"] = True
         record["run_error"] = str(interrupted) or "measurement runner interrupted by SIGINT"
-        if replay_process is not None:
-            stop_process_group(replay_process)
-            record["tcpreplay_exit_code"] = replay_process.returncode
-        if app_process is not None:
-            stop_process_group(app_process)
-            record["netscope_exit_code"] = app_process.returncode
-        app_end = time.monotonic()
-        if replay_start is not None and replay_end is None:
-            replay_end = time.monotonic()
     except (OSError, RuntimeError, subprocess.SubprocessError) as error:
         record["run_error"] = str(error)
+    finally:
         if replay_process is not None:
-            stop_process_group(replay_process)
-            record["tcpreplay_exit_code"] = replay_process.returncode
+            record["tcpreplay_exit_code"] = stop_process_group(replay_process)
         if app_process is not None:
-            stop_process_group(app_process)
-            record["netscope_exit_code"] = app_process.returncode
+            record["netscope_exit_code"] = stop_process_group(app_process)
         app_end = time.monotonic()
         if replay_start is not None and replay_end is None:
-            replay_end = time.monotonic()
-    finally:
-        if replay_process is not None and replay_process.poll() is None:
-            stop_process_group(replay_process)
-        if app_process is not None and app_process.poll() is None:
-            stop_process_group(app_process)
+            replay_end = app_end
         if replay_reader is not None:
             replay_reader.join(timeout=2.0)
         if app_reader is not None:
@@ -978,7 +954,7 @@ def run_one(
         "sender_tx_dropped": counter_delta(before_tx, after_tx, "tx", "dropped"),
         "sender_tx_errors": counter_delta(before_tx, after_tx, "tx", "errors"),
     }
-    record["process_elapsed_wall_seconds"] = (app_end or time.monotonic()) - app_start
+    record["process_elapsed_wall_seconds"] = app_end - app_start
     record["replay_elapsed_wall_seconds"] = replay_end - replay_start if replay_start is not None and replay_end is not None else None
     record["resource_measurements"] = parse_time_output(time_path)
     record["tcpreplay"] = tcpreplay_counts((run_dir / "tcpreplay.stdout.log").read_text(errors="replace") if (run_dir / "tcpreplay.stdout.log").exists() else "")

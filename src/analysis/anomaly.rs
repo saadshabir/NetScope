@@ -132,14 +132,9 @@ impl AnomalyDetector {
         config: AnomalyConfig,
         path: &std::path::Path,
     ) -> Result<Self, std::io::Error> {
-        let alert_sink = AlertJsonlSink::open(path)?;
-        Ok(AnomalyDetector {
-            syn_flood: SynFloodState::new(config.syn_flood.clone()),
-            port_scan: PortScanState::new(config.port_scan.clone()),
-            config,
-            alert_sink: Some(alert_sink),
-            latest_event_ts: None,
-            last_cleanup_ts: None,
+        Ok(Self {
+            alert_sink: Some(AlertJsonlSink::open(path)?),
+            ..Self::new(config)
         })
     }
 

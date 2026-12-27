@@ -2,13 +2,26 @@
 
 from __future__ import annotations
 
+import io
+import json
 import tempfile
 import unittest
 from argparse import Namespace
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
-from live_capture import check_linux_environment, classify_run, pcap_records_and_tcp_sequences, verify_forwarding_disabled, write_report
+from live_capture import (
+    check_linux_environment,
+    classify_run,
+    packet_command_prefix,
+    parse_args,
+    parse_time_output,
+    pcap_records_and_tcp_sequences,
+    process_group_options,
+    run_one,
+    verify_forwarding_disabled,
+    write_report,
+)
 from run_offline import time_adapter
 from workloads import generate_workload
 
@@ -45,6 +58,93 @@ def complete_record(rate: float, *, captured: int = 100) -> dict:
 
 
 class LinuxEnvironmentTests(unittest.TestCase):
+    def test_time_file_reports_missing_readings_and_retains_raw_output(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "netscope.time.txt"
+            self.assertEqual(parse_time_output(path), {
+                "user_cpu_seconds": None, "system_cpu_seconds": None,
+                "peak_rss_bytes": None, "wall_seconds_reported_by_time": None,
+            })
+            raw = ("User time (seconds): 0.05\nSystem time (seconds): 0.02\n"
+                   "Elapsed (wall clock) time (h:mm:ss or m:ss): 1:02.30\n"
+                   "Maximum resident set size (kbytes): 123\n")
+            path.write_text(raw)
+            self.assertEqual(parse_time_output(path), {
+                "user_cpu_seconds": 0.05, "system_cpu_seconds": 0.02,
+                "peak_rss_bytes": 123 * 1024, "wall_seconds_reported_by_time": 62.3, "raw": raw,
+            })
+
+    def test_non_root_commands_drop_identity_before_opening_outputs(self) -> None:
+        with patch("live_capture.os.geteuid", return_value=1001), \
+             patch("live_capture.os.getegid", return_value=1002), \
+             patch("live_capture.os.getgroups", return_value=[1002, 44]), \
+             patch("live_capture.shutil.which", return_value="/usr/bin/sudo"), \
+             patch("live_capture.Path.is_file", return_value=True), \
+             patch("live_capture.subprocess.run", return_value=Mock(returncode=0)) as probe:
+            prefix = packet_command_prefix()
+        self.assertEqual(prefix, [
+            "sudo", "-n", "/usr/bin/setpriv",
+            "--reuid=1001", "--regid=1002", "--groups=1002,44",
+            "--bounding-set=-all,+net_raw", "--inh-caps=-all,+net_raw",
+            "--ambient-caps=-all,+net_raw", "--no-new-privs", "--",
+        ])
+        self.assertEqual(probe.call_args.args[0], [*prefix, "/usr/bin/true"])
+
+        def finished_process(output: bytes) -> Mock:
+            process = Mock(stdout=io.BytesIO(output))
+            process.poll.return_value = process.wait.return_value = 0
+            return process
+
+        replay = finished_process(b"Successful packets: 100\nRated: 100000 pps\n")
+        capture = finished_process(b"")
+        stats = {"available": True, "rx": {"dropped": 0}, "tx": {"dropped": 0}}
+        with tempfile.TemporaryDirectory() as directory, \
+             patch("live_capture.sys.argv", ["live_capture.py", "--output-dir", directory]), \
+             patch("live_capture.interface_stats", return_value=stats), \
+             patch("live_capture.verify_forwarding_disabled", return_value={}), \
+             patch("live_capture.subprocess.Popen", side_effect=[capture, replay]) as launch, \
+             patch("live_capture.wait_for_ready", return_value={}) as ready:
+            output = Path(directory)
+            trace = output / "trace.pcap"
+            manifest = generate_workload("steady-flow", 100, trace)
+
+            def write_outputs(*_args: object) -> dict:
+                command = launch.call_args.args[0]
+                summary = Path(command[command.index("--summary-json") + 1])
+                pcap = Path(command[command.index("--write-pcap") + 1])
+                summary.touch(mode=0o600)
+                pcap.touch(mode=0o600)
+                summary.write_text(json.dumps(complete_record(100_000)["netscope_summary"]))
+                pcap.write_bytes(trace.read_bytes())
+                return {}
+
+            ready.side_effect = write_outputs
+            result = run_one(
+                output_dir=output, run_id="trial", target_rate=100_000, repetition=1,
+                packet_count=100, args=parse_args(), privilege_prefix=prefix,
+                binary=output / "netscope", trace=trace, trace_hash=manifest["pcap_sha256"],
+            )
+        self.assertEqual(result["classification"], "zero_observed_loss")
+        self.assertEqual(result["captured_pcap"]["sha256"], manifest["pcap_sha256"])
+        self.assertEqual(result["identifier_reconciliation"]["unique_valid_sequence_ids"], 100)
+        self.assertEqual(launch.call_count, 2)
+        for call, command in zip(launch.call_args_list, ("/usr/bin/time", "tcpreplay")):
+            self.assertEqual(call.args[0][:len(prefix) + 1], [*prefix, command])
+            for key, value in process_group_options().items():
+                self.assertEqual(call.kwargs[key], value)
+                self.assertEqual(probe.call_args.kwargs[key], value)
+
+    def test_failed_capability_probe_never_falls_back_to_root(self) -> None:
+        with patch("live_capture.os.geteuid", return_value=1001), \
+             patch("live_capture.os.getgroups", return_value=[]), \
+             patch("live_capture.shutil.which", return_value="/usr/bin/sudo"), \
+             patch("live_capture.Path.is_file", return_value=True), \
+             patch("live_capture.subprocess.run", return_value=Mock(returncode=1)) as probe:
+            with self.assertRaisesRegex(RuntimeError, "CAP_NET_RAW"):
+                packet_command_prefix()
+        probe.assert_called_once()
+        self.assertIn("--clear-groups", probe.call_args.args[0])
+
     def test_both_runners_accept_ubuntu_gnu_time_version(self) -> None:
         states = {
             "tx": {"available": True, "flags": ["UP"], "kind": "veth", "ifindex": 1, "iflink": 2, "address": "02:00:00:00:00:02"},

@@ -471,7 +471,6 @@ const PERF_PING_SAMPLES = 8;
 const PERF_PING_INTERVAL_MS = 10000;
 const PERF_OVERLAY_UPDATE_INTERVAL_MS = 250;
 const CHART_SAMPLE_INTERVAL_MS = 250;
-const FLOW_TABLE_UPDATE_INTERVAL_MS = 0;
 const UPDATE_INTERVAL_STORAGE_KEY = 'netscope.updateIntervalMs';
 const DEFAULT_UPDATE_INTERVAL_MS = perfEnabled ? 33 : 1000;
 const ALLOWED_UPDATE_INTERVALS = [33, 100, 250, 500, 1000];
@@ -504,7 +503,6 @@ let rafScheduled = false;
 let forceRenderPending = false;
 let lastRenderAtMs = 0;
 let lastChartPointAtMs = 0;
-let lastFlowTableUpdateAtMs = 0;
 let dashboardPaused = false;
 let updateIntervalMs = loadUpdateIntervalMs();
 
@@ -512,9 +510,11 @@ const flowRows = [];
 let lastFlowTableSignature = '';
 
 const recentPacketIds = new Set();
-const recentPacketQueue = [];
 
 const chartData = { labels: [], mbps: [], pps: [] };
+const chartTime = new Intl.DateTimeFormat(undefined, {
+  hour: '2-digit', minute: '2-digit', second: '2-digit'
+});
 let chart = null;
 
 const ui = {};
@@ -526,7 +526,6 @@ function resetLiveStreamTracking() {
   lastFrameSeq = null;
   droppedFrames = 0;
   lastFlowTableSignature = '';
-  lastFlowTableUpdateAtMs = 0;
 }
 
 function loadUpdateIntervalMs() {
@@ -602,6 +601,12 @@ function connect() {
 
   ws.onopen = () => {
     resetLiveStreamTracking();
+    clockOffsetMs = 0;
+    pingSampleCount = 0;
+    latencySamples = [];
+    frameRenderTimes = [];
+    lastPerfOverlayUpdateMs = 0;
+    if (perfEnabled) updatePerfOverlay();
     pendingPackets = [];
     pendingAlerts = [];
     resetAlertsPending = dashboardPaused;
@@ -798,12 +803,8 @@ function renderStatsTick(msg, renderTsMs) {
   ui.cardDispatchDrops.textContent = String(msg.dispatch_drops_total ?? '—');
 
   if (chartData.labels.length === 0 || renderTsMs - lastChartPointAtMs >= CHART_SAMPLE_INTERVAL_MS) {
-    const label = new Date(renderTsMs).toLocaleTimeString([], {
-      hour: '2-digit',
-      minute: '2-digit',
-      second: '2-digit'
-    });
-    chartData.labels.push(chartData.labels.length % 4 === 0 ? label : '');
+    // Chart.js selects the visible ticks as the time window scrolls.
+    chartData.labels.push(chartTime.format(renderTsMs));
     chartData.mbps.push(msg.mbps);
     chartData.pps.push(msg.pps);
     if (chartData.labels.length > MAX_CHART_POINTS) {
@@ -815,15 +816,17 @@ function renderStatsTick(msg, renderTsMs) {
     chart.update('none');
   }
 
-  updateFlowTable(msg.top_flows, renderTsMs);
+  updateFlowTable(msg.top_flows);
 
+  if (!perfEnabled) return;
   frameRenderTimes.push(renderTsMs);
   while (frameRenderTimes.length > 0 && renderTsMs - frameRenderTimes[0] > 60000) {
     frameRenderTimes.shift();
   }
 
-  if (perfEnabled && typeof msg.server_ts === 'number') {
-    const adjustedServerTs = msg.server_ts + clockOffsetMs;
+  if (pingSampleCount > 0 && typeof msg.server_ts === 'number') {
+    // The ping estimates server time minus browser time.
+    const adjustedServerTs = msg.server_ts - clockOffsetMs;
     const latencyMs = renderTsMs - adjustedServerTs;
     if (Number.isFinite(latencyMs)) {
       latencySamples.push(latencyMs);
@@ -831,8 +834,8 @@ function renderStatsTick(msg, renderTsMs) {
         latencySamples.shift();
       }
     }
-    updatePerfOverlay(renderTsMs);
   }
+  updatePerfOverlay(renderTsMs);
 }
 
 // ======================================================================
@@ -920,7 +923,7 @@ function renderFlowRow(row, rank, flow) {
   setCellText(row.cells[6], formatFlowDetails(flow));
 }
 
-function updateFlowTable(flows, renderTsMs) {
+function updateFlowTable(flows) {
   const tbody = ui.flowsBody;
   const empty = ui.flowsEmpty;
   if (!tbody || !empty) {
@@ -930,22 +933,12 @@ function updateFlowTable(flows, renderTsMs) {
   if (!flows || flows.length === 0) {
     empty.style.display = '';
     lastFlowTableSignature = '';
-    lastFlowTableUpdateAtMs = renderTsMs;
     clearFlowRows();
-    return;
-  }
-
-  if (
-    FLOW_TABLE_UPDATE_INTERVAL_MS > 0 &&
-    lastFlowTableUpdateAtMs > 0 &&
-    renderTsMs - lastFlowTableUpdateAtMs < FLOW_TABLE_UPDATE_INTERVAL_MS
-  ) {
     return;
   }
 
   const nextSignature = flowTableSignature(flows);
   if (nextSignature === lastFlowTableSignature) {
-    lastFlowTableUpdateAtMs = renderTsMs;
     return;
   }
 
@@ -978,7 +971,6 @@ function updateFlowTable(flows, renderTsMs) {
   }
 
   lastFlowTableSignature = nextSignature;
-  lastFlowTableUpdateAtMs = renderTsMs;
 }
 
 // ======================================================================
@@ -1001,7 +993,6 @@ function resetPacketView() {
   }
   ui.packetsBody.replaceChildren();
   recentPacketIds.clear();
-  recentPacketQueue.length = 0;
   clearPacketSelection();
   ui.sampleRate.textContent = rate === 0 ? '(disabled)' : rate ? `(1 in ${rate.toLocaleString()})` : '';
   ui.packetsEmpty.textContent = rate === 0 ? 'Packet sampling is disabled' : 'Waiting for packets...';
@@ -1022,19 +1013,18 @@ function revealPacketRow(row) {
 }
 
 function appendPacketRow(pkt) {
-  if (typeof pkt.id === 'number') {
-    if (recentPacketIds.has(pkt.id)) {
-      return;
-    }
-    recentPacketIds.add(pkt.id);
-    recentPacketQueue.push(pkt.id);
-  }
-
   const tbody = ui.packetsBody;
   const empty = ui.packetsEmpty;
   if (!tbody || !empty) {
     return;
   }
+  if (typeof pkt.id === 'number') {
+    if (recentPacketIds.has(pkt.id)) {
+      return;
+    }
+    recentPacketIds.add(pkt.id);
+  }
+
   empty.style.display = 'none';
 
   const tr = document.createElement('tr');
@@ -1051,28 +1041,15 @@ function appendPacketRow(pkt) {
   tr.appendChild(cell(pkt.len));
   tr.appendChild(cell(pkt.info));
 
-  // Insert at top
-  if (tbody.firstChild) {
-    tbody.insertBefore(tr, tbody.firstChild);
-  } else {
-    tbody.appendChild(tr);
-  }
-
-  // Trim excess
+  tbody.prepend(tr);
+  // Only visible rows participate in deduplication.
   while (tbody.children.length > MAX_PACKETS) {
-    const removed = tbody.lastChild;
-    if (removed) {
-      const removedId = Number(removed.dataset.id);
-      if (Number.isFinite(removedId)) {
-        recentPacketIds.delete(removedId);
-      }
-    }
-    if (removed && Number(removed.dataset.id) === selectedPacketId) {
-      clearPacketSelection();
-    }
-    tbody.removeChild(removed);
+    const removed = tbody.lastElementChild;
+    const removedId = Number(removed.dataset.id);
+    recentPacketIds.delete(removedId);
+    if (removedId === selectedPacketId) clearPacketSelection();
+    removed.remove();
   }
-
 }
 
 function flushPendingPackets() {
@@ -1093,16 +1070,6 @@ function flushPendingPackets() {
     const row = focused.isConnected ? focused : ui.packetsBody.lastElementChild;
     if (row !== focused) row.focus({ preventScroll: true });
     revealPacketRow(row);
-  }
-
-  while (recentPacketQueue.length > MAX_PACKETS * 2) {
-    const evicted = recentPacketQueue.shift();
-    if (evicted == null) {
-      continue;
-    }
-    if (!ui.packetsBody || !ui.packetsBody.querySelector(`tr[data-id="${evicted}"]`)) {
-      recentPacketIds.delete(evicted);
-    }
   }
 }
 
@@ -1231,7 +1198,6 @@ function switchTab(name, btn) {
 // ======================================================================
 function startPerfPings() {
   stopPerfPings();
-  pingSampleCount = 0;
   sendPerfPing();
   pingTimer = setInterval(sendPerfPing, PERF_PING_INTERVAL_MS);
 }

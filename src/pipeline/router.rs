@@ -26,12 +26,7 @@ pub fn shard_for_packet_with_linktype(
     num_shards: usize,
     link_type: LinkType,
 ) -> usize {
-    if num_shards == 0 {
-        return 0;
-    }
-
-    // Unsupported datalinks are forced to shard 0 to preserve flow coherence.
-    if matches!(link_type, LinkType::Unsupported(_)) {
+    if num_shards <= 1 {
         return 0;
     }
 
@@ -52,7 +47,8 @@ fn fast_flow_hash_with_linktype(data: &[u8], link_type: LinkType) -> u64 {
         LinkType::LinuxSll2 => fast_flow_hash_linux_sll2(data),
         LinkType::LoopbackNull | LinkType::LoopbackLoop => fast_flow_hash_ip_at_offset(data, 4),
         LinkType::RawIp => fast_flow_hash_ip_at_offset(data, 0),
-        LinkType::Unsupported(_) => byte_hash(data),
+        // Keep unsupported datalinks on shard zero.
+        LinkType::Unsupported(_) => 0,
     }
 }
 
@@ -136,21 +132,7 @@ fn hash_ipv4(data: &[u8], offset: usize) -> u64 {
 
     let (src_port, dst_port) = extract_ports(data, transport_offset, protocol);
 
-    // Canonical ordering: always hash (min, max) so both directions map to same shard.
-    let mut hasher = ahash::AHasher::default();
-    protocol.hash(&mut hasher);
-    if (src_ip, src_port) <= (dst_ip, dst_port) {
-        src_ip.hash(&mut hasher);
-        src_port.hash(&mut hasher);
-        dst_ip.hash(&mut hasher);
-        dst_port.hash(&mut hasher);
-    } else {
-        dst_ip.hash(&mut hasher);
-        dst_port.hash(&mut hasher);
-        src_ip.hash(&mut hasher);
-        src_port.hash(&mut hasher);
-    }
-    hasher.finish()
+    hash_endpoints(protocol, (src_ip, src_port), (dst_ip, dst_port))
 }
 
 #[inline]
@@ -177,19 +159,17 @@ fn hash_ipv6(data: &[u8], offset: usize) -> u64 {
         extract_ports(data, transport_offset, next_header)
     };
 
+    hash_endpoints(next_header, (src_ip, src_port), (dst_ip, dst_port))
+}
+
+#[inline]
+fn hash_endpoints(protocol: u8, src: (&[u8], u16), dst: (&[u8], u16)) -> u64 {
+    // Both directions of a flow must reach the same shard.
+    let (a, b) = if src <= dst { (src, dst) } else { (dst, src) };
     let mut hasher = ahash::AHasher::default();
-    next_header.hash(&mut hasher);
-    if (src_ip, src_port) <= (dst_ip, dst_port) {
-        src_ip.hash(&mut hasher);
-        src_port.hash(&mut hasher);
-        dst_ip.hash(&mut hasher);
-        dst_port.hash(&mut hasher);
-    } else {
-        dst_ip.hash(&mut hasher);
-        dst_port.hash(&mut hasher);
-        src_ip.hash(&mut hasher);
-        src_port.hash(&mut hasher);
-    }
+    protocol.hash(&mut hasher);
+    a.hash(&mut hasher);
+    b.hash(&mut hasher);
     hasher.finish()
 }
 
@@ -286,6 +266,7 @@ mod tests {
 
         // IPv4: version=4, ihl=5, protocol=6 (TCP)
         pkt[0] = 0x45;
+        pkt[2..4].copy_from_slice(&40u16.to_be_bytes());
         pkt[9] = 6;
         pkt[12..16].copy_from_slice(&src_ip);
         pkt[16..20].copy_from_slice(&dst_ip);
@@ -293,6 +274,8 @@ mod tests {
         // TCP: src_port, dst_port
         pkt[20..22].copy_from_slice(&src_port.to_be_bytes());
         pkt[22..24].copy_from_slice(&dst_port.to_be_bytes());
+        pkt[32] = 0x50; // TCP data offset
+        pkt[33] = 0x02; // SYN
 
         pkt
     }
@@ -370,15 +353,6 @@ mod tests {
         pkt
     }
 
-    fn make_tcp_ipv4_raw_packet(
-        src_ip: [u8; 4],
-        dst_ip: [u8; 4],
-        src_port: u16,
-        dst_port: u16,
-    ) -> Vec<u8> {
-        make_tcp_ipv4_payload(src_ip, dst_ip, src_port, dst_port)
-    }
-
     #[test]
     fn same_flow_same_shard() {
         let frame_ab = make_tcp_ipv4_frame([10, 0, 0, 1], [10, 0, 0, 2], 12345, 80);
@@ -433,8 +407,8 @@ mod tests {
 
     #[test]
     fn raw_ip_same_flow_same_shard() {
-        let pkt_ab = make_tcp_ipv4_raw_packet([192, 0, 2, 10], [192, 0, 2, 20], 40000, 8443);
-        let pkt_ba = make_tcp_ipv4_raw_packet([192, 0, 2, 20], [192, 0, 2, 10], 8443, 40000);
+        let pkt_ab = make_tcp_ipv4_payload([192, 0, 2, 10], [192, 0, 2, 20], 40000, 8443);
+        let pkt_ba = make_tcp_ipv4_payload([192, 0, 2, 20], [192, 0, 2, 10], 8443, 40000);
 
         let shard_ab = shard_for_packet_with_linktype(&pkt_ab, 8, LinkType::RawIp);
         let shard_ba = shard_for_packet_with_linktype(&pkt_ba, 8, LinkType::RawIp);
@@ -492,6 +466,7 @@ mod tests {
         src_ip: [u8; 16],
         dst_ip: [u8; 16],
         fragment_id: u32,
+        payload_prefix: [u8; 4],
     ) -> Vec<u8> {
         // Ethernet + IPv6 fixed header + Fragment(8) + fragment payload(12)
         let mut frame = vec![0u8; 14 + 40 + 8 + 12];
@@ -513,6 +488,7 @@ mod tests {
         let fragment_field = 1u16 << 3;
         frame[frag + 2..frag + 4].copy_from_slice(&fragment_field.to_be_bytes());
         frame[frag + 4..frag + 8].copy_from_slice(&fragment_id.to_be_bytes());
+        frame[frag + 8..frag + 12].copy_from_slice(&payload_prefix);
 
         frame
     }
@@ -522,8 +498,14 @@ mod tests {
         let src = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
         let dst = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2];
 
-        let frame_ab = make_ipv6_non_initial_fragment(src, dst, 1234);
-        let frame_ba = make_ipv6_non_initial_fragment(dst, src, 1234);
+        // These bytes are payload, even if they look like TCP ports. Compare
+        // full hashes so a shard collision cannot hide an accidental port read.
+        let frame_ab = make_ipv6_non_initial_fragment(src, dst, 1234, [0x30, 0x39, 0, 80]);
+        let frame_ba = make_ipv6_non_initial_fragment(dst, src, 1234, [0; 4]);
+        assert_eq!(
+            fast_flow_hash_ethernet(&frame_ab),
+            fast_flow_hash_ethernet(&frame_ba)
+        );
 
         let shard_ab = shard_for_packet(&frame_ab, 8);
         let shard_ba = shard_for_packet(&frame_ba, 8);

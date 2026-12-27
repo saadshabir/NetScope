@@ -3,9 +3,8 @@ use crossbeam_channel::{Receiver, Sender, bounded};
 #[derive(Debug)]
 pub struct PacketBufPool {
     pool: Receiver<Vec<u8>>,
-    returner: Sender<Vec<u8>>,
+    returner: PacketBufReturner,
     initial_capacity: usize,
-    max_return_capacity: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -20,16 +19,18 @@ impl PacketBufPool {
         // Most frames fit in 2 KiB. Grow individual buffers on demand for
         // jumbo frames instead of reserving a full snaplen for every slot.
         let initial_capacity = buf_size.min(2048);
-        let max_return_capacity = buf_size.saturating_mul(8).max(buf_size);
+        let max_return_capacity = buf_size.saturating_mul(8);
         let (tx, rx) = bounded::<Vec<u8>>(capacity);
         for _ in 0..capacity {
             let _ = tx.try_send(Vec::with_capacity(initial_capacity));
         }
         PacketBufPool {
             pool: rx,
-            returner: tx,
+            returner: PacketBufReturner {
+                returner: tx,
+                max_return_capacity,
+            },
             initial_capacity,
-            max_return_capacity,
         }
     }
 
@@ -46,19 +47,12 @@ impl PacketBufPool {
         }
     }
 
-    pub fn release(&self, mut buf: Vec<u8>) {
-        if buf.capacity() > self.max_return_capacity {
-            return;
-        }
-        buf.clear();
-        let _ = self.returner.try_send(buf);
+    pub fn release(&self, buf: Vec<u8>) {
+        self.returner.release(buf);
     }
 
     pub fn returner(&self) -> PacketBufReturner {
-        PacketBufReturner {
-            returner: self.returner.clone(),
-            max_return_capacity: self.max_return_capacity,
-        }
+        self.returner.clone()
     }
 }
 

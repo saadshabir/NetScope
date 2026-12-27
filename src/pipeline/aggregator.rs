@@ -83,10 +83,8 @@ struct AggregatorState {
     num_workers: usize,
     /// Latest merged tick (main thread reads this for CLI stats).
     latest_tick: Option<AggregatedTick>,
-    /// Per-shard final snapshots collected on shutdown.
-    shard_snapshots: Vec<Option<Vec<FlowSnapshot>>>,
-    /// Cumulative packet and flow accounting collected from workers.
-    worker_stats: WorkerRunStats,
+    /// Keep the final counts and flows together so replacement updates both.
+    shutdowns: Vec<Option<ShardShutdown>>,
     /// Output errors recorded by the capture sinks.
     output_errors: Vec<String>,
     /// Fatal error that should terminate capture.
@@ -99,8 +97,7 @@ impl AggregatorHandle {
             inner: Arc::new(Mutex::new(AggregatorState {
                 num_workers,
                 latest_tick: None,
-                shard_snapshots: vec![None; num_workers],
-                worker_stats: WorkerRunStats::default(),
+                shutdowns: (0..num_workers).map(|_| None).collect(),
                 output_errors: Vec::new(),
                 fatal_error: None,
             })),
@@ -115,7 +112,7 @@ impl AggregatorHandle {
     pub(super) fn missing_shards(&self) -> Vec<usize> {
         let state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         state
-            .shard_snapshots
+            .shutdowns
             .iter()
             .enumerate()
             .filter_map(|(shard, snapshot)| snapshot.is_none().then_some(shard))
@@ -123,10 +120,12 @@ impl AggregatorHandle {
     }
 
     pub fn worker_stats(&self) -> WorkerRunStats {
-        self.inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .worker_stats
+        let state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut total = WorkerRunStats::default();
+        for shutdown in state.shutdowns.iter().flatten() {
+            total.merge(shutdown.stats);
+        }
+        total
     }
 
     pub fn output_errors(&self) -> Vec<String> {
@@ -152,10 +151,10 @@ impl AggregatorHandle {
             Err(poisoned) => poisoned.into_inner(),
         };
         let mut all: Vec<FlowSnapshot> = state
-            .shard_snapshots
-            .drain(..)
+            .shutdowns
+            .iter_mut()
             .flatten()
-            .flat_map(|flows| flows.into_iter())
+            .flat_map(|shutdown| std::mem::take(&mut shutdown.flows))
             .collect();
         all.sort_by(|a, b| b.bytes_total.cmp(&a.bytes_total));
         all
@@ -309,21 +308,19 @@ fn handle_event(
 }
 
 fn record_shutdown_snapshot(state: &mut AggregatorState, shutdown: ShardShutdown) {
-    if shutdown.shard_id >= state.shard_snapshots.len() {
-        state
-            .shard_snapshots
-            .resize_with(shutdown.shard_id + 1, || None);
+    if shutdown.shard_id >= state.shutdowns.len() {
+        state.shutdowns.resize_with(shutdown.shard_id + 1, || None);
     }
 
-    if state.shard_snapshots[shutdown.shard_id].is_some() {
+    if state.shutdowns[shutdown.shard_id].is_some() {
         tracing::debug!(
             shard = shutdown.shard_id,
             "duplicate shutdown snapshot received; replacing previous value"
         );
     }
 
-    state.worker_stats.merge(shutdown.stats);
-    state.shard_snapshots[shutdown.shard_id] = Some(shutdown.flows);
+    let shard_id = shutdown.shard_id;
+    state.shutdowns[shard_id] = Some(shutdown);
 }
 
 fn handle_fatal_error(
@@ -606,45 +603,51 @@ mod tests {
         assert!(pending.iter().all(Option::is_none));
     }
 
-    fn shutdown_snapshot_ports(shards: &[(usize, u16)]) -> Vec<u16> {
+    fn shutdown_results(shards: &[(usize, u16, u64)]) -> (Vec<u16>, u64) {
         let (tx, rx) = crossbeam_channel::unbounded();
         let handle = AggregatorHandle::new(2);
         let thread_handle = handle.clone();
         let join = std::thread::spawn(move || run(rx, thread_handle, test_config(10)));
 
-        for &(shard_id, port) in shards {
+        for &(shard_id, port, processed_frames) in shards {
             tx.send(WorkerEvent::Shutdown(ShardShutdown {
                 shard_id,
                 flows: vec![test_snapshot(port)],
-                stats: WorkerRunStats::default(),
+                stats: WorkerRunStats {
+                    processed_frames,
+                    ..Default::default()
+                },
             }))
             .unwrap();
         }
         drop(tx);
         join.join().unwrap();
 
+        let processed = handle.worker_stats().processed_frames;
         let mut ports: Vec<_> = handle
             .take_final_snapshots()
             .iter()
             .map(|f| f.endpoint_a.port)
             .collect();
         ports.sort_unstable();
-        ports
+        assert_eq!(handle.worker_stats().processed_frames, processed);
+        assert!(handle.take_final_snapshots().is_empty());
+        (ports, processed)
     }
 
     #[test]
     fn collects_all_shutdown_snapshots_before_exit() {
         assert_eq!(
-            shutdown_snapshot_ports(&[(0, 1001), (1, 1002)]),
-            [1001, 1002]
+            shutdown_results(&[(0, 1001, 7), (1, 1002, 11)]),
+            (vec![1001, 1002], 18)
         );
     }
 
     #[test]
     fn duplicate_shutdown_snapshot_replaces_same_shard() {
         assert_eq!(
-            shutdown_snapshot_ports(&[(0, 2001), (0, 2002), (1, 2003)]),
-            [2002, 2003]
+            shutdown_results(&[(0, 2001, u64::MAX), (1, 2003, 11), (0, 2002, 5)]),
+            (vec![2002, 2003], 16)
         );
     }
 }

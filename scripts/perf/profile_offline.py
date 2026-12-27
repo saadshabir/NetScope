@@ -42,6 +42,9 @@ def main() -> int:
     if args.workload == "analysis-heavy" and args.mode == "pipeline":
         parser.error("pipeline mode does not support enabled anomaly detection")
 
+    if sys.platform != "darwin" and not sys.platform.startswith("linux"):
+        parser.error(f"no offline profiler adapter for {sys.platform}")
+
     output_root = (ROOT / args.output_dir).resolve() if not args.output_dir.is_absolute() else args.output_dir.resolve()
     output_root.mkdir(parents=True, exist_ok=False)
     source = git_source_state(output_root)
@@ -92,49 +95,50 @@ def main() -> int:
                 stderr=stderr,
                 start_new_session=(os.name == "posix"),
             )
-            time.sleep(0.05)
-            if sys.platform == "darwin":
-                profiler_command = [
-                    "/usr/bin/sample",
-                    str(app.pid),
-                    str(args.duration_seconds),
-                    "1",
-                    "-fullPaths",
-                    "-file",
-                    str(profile_path),
-                ]
-            elif sys.platform.startswith("linux"):
-                profiler_command = [
-                    "perf",
-                    "record",
-                    "--call-graph",
-                    "dwarf",
-                    "-F",
-                    "99",
-                    "-p",
-                    str(app.pid),
-                    "-o",
-                    str(profile_path),
-                    "--",
-                    "sleep",
-                    str(args.duration_seconds),
-                ]
-            else:
-                app.kill()
-                app.wait()
-                parser.error(f"no offline profiler adapter for {sys.platform}")
+            try:
+                time.sleep(0.05)
+                if sys.platform == "darwin":
+                    profiler_command = [
+                        "/usr/bin/sample",
+                        str(app.pid),
+                        str(args.duration_seconds),
+                        "1",
+                        "-fullPaths",
+                        "-file",
+                        str(profile_path),
+                    ]
+                else:
+                    profiler_command = [
+                        "perf",
+                        "record",
+                        "--call-graph",
+                        "dwarf",
+                        "-F",
+                        "99",
+                        "-p",
+                        str(app.pid),
+                        "-o",
+                        str(profile_path),
+                        "--",
+                        "sleep",
+                        str(args.duration_seconds),
+                    ]
 
-            profiler = subprocess.run(
-                profiler_command,
-                cwd=ROOT,
-                capture_output=True,
-                text=True,
-                timeout=args.duration_seconds + 30,
-                check=False,
-            )
-            (output_root / "profiler.stdout.txt").write_text(profiler.stdout)
-            (output_root / "profiler.stderr.txt").write_text(profiler.stderr)
-            app_exit = app.wait(timeout=1800)
+                profiler = subprocess.run(
+                    profiler_command,
+                    cwd=ROOT,
+                    capture_output=True,
+                    text=True,
+                    timeout=args.duration_seconds + 30,
+                    check=False,
+                )
+                (output_root / "profiler.stdout.txt").write_text(profiler.stdout)
+                (output_root / "profiler.stderr.txt").write_text(profiler.stderr)
+                app_exit = app.wait(timeout=1800)
+            finally:
+                if app.poll() is None:
+                    app.kill()
+                    app.wait()
 
     if summary_path.exists():
         try:

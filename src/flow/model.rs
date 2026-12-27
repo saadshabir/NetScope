@@ -142,7 +142,7 @@ impl FlowEntry {
         // Accumulate RTT updates and seq-tracker deltas into plain scalars so
         // no heap allocation is needed on the hot path.
         let mut rtt_last: Option<f64> = None;
-        let mut rtt_min: Option<f64> = None;
+        let mut rtt_min = self.rtt_min_ms;
         let mut rtt_ewma: Option<f64> = self.rtt_ewma_ms;
         let mut rtt_count: u64 = 0;
         let mut retrans_delta: u64 = 0;
@@ -157,10 +157,9 @@ impl FlowEntry {
             if let Some(ack_no) = ack {
                 if track_rtt {
                     // Stream RTT samples via callback -- no Vec allocation.
-                    let rtt_min_prev = self.rtt_min_ms;
                     receiver.on_ack(ts, ack_no, |rtt_ms| {
                         rtt_last = Some(rtt_ms);
-                        rtt_min = Some(match rtt_min_prev.or(rtt_min) {
+                        rtt_min = Some(match rtt_min {
                             Some(prev_min) => prev_min.min(rtt_ms),
                             None => rtt_ms,
                         });
@@ -203,9 +202,7 @@ impl FlowEntry {
         // Write RTT results back to self -- no intermediate Vec needed.
         if rtt_count > 0 {
             self.rtt_last_ms = rtt_last;
-            if let Some(m) = rtt_min {
-                self.rtt_min_ms = Some(self.rtt_min_ms.map_or(m, |prev| prev.min(m)));
-            }
+            self.rtt_min_ms = rtt_min;
             self.rtt_ewma_ms = rtt_ewma;
             self.rtt_samples += rtt_count;
         }

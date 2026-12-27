@@ -19,11 +19,6 @@ pub mod web;
 #[cfg(feature = "dashboard")]
 pub use web::packet_data::build_packet_data;
 
-// ---------------------------------------------------------------------------
-// Shared helper functions used by both the binary (main.rs) and the pipeline
-// workers. Placed here so they're accessible from the library crate.
-// ---------------------------------------------------------------------------
-
 /// Extract anomaly-relevant fields from a parsed packet and feed them to the
 /// anomaly detector.
 pub fn maybe_analyze_anomaly(
@@ -31,8 +26,8 @@ pub fn maybe_analyze_anomaly(
     ts: f64,
     packet: &protocol::ParsedPacket<'_>,
 ) -> Result<Vec<analysis::anomaly::Alert>, std::io::Error> {
-    detector.advance_time(ts);
     let Some((proto, src, dst)) = flow::packet_endpoints(packet) else {
+        detector.advance_time(ts);
         return Ok(Vec::new());
     };
     let (tcp_syn, tcp_ack) = match &packet.transport {

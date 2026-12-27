@@ -12,7 +12,7 @@ use axum::{
     Router,
     extract::{
         Request, State,
-        ws::{Message, WebSocket, WebSocketUpgrade},
+        ws::{Message, Utf8Bytes, WebSocket, WebSocketUpgrade},
     },
     http::{StatusCode, Uri, header},
     middleware::{self, Next},
@@ -41,7 +41,23 @@ use super::packet_store::PacketStore;
 #[derive(Clone)]
 struct BroadcastFrame {
     frame_seq: Option<u64>,
-    json: Arc<str>,
+    json: Utf8Bytes,
+}
+
+impl BroadcastFrame {
+    fn new(frame_seq: Option<u64>, mut json: String) -> Self {
+        // The latest frame and broadcast queue can retain this buffer across ticks.
+        // Trim serialization slack once before sharing it with all subscribers.
+        json.shrink_to_fit();
+        Self {
+            frame_seq,
+            json: json.into(),
+        }
+    }
+
+    fn into_message(self) -> Message {
+        Message::Text(self.json)
+    }
 }
 
 #[derive(Clone)]
@@ -315,10 +331,7 @@ async fn broadcast_frame(state: &Arc<AppState>, frame_seq: u64, frame: Frame) {
     let msg = WsServerMsg::Frame(frame);
     match serde_json::to_string(&msg) {
         Ok(json) => {
-            let frame = BroadcastFrame {
-                frame_seq: Some(frame_seq),
-                json: Arc::<str>::from(json),
-            };
+            let frame = BroadcastFrame::new(Some(frame_seq), json);
             {
                 let mut latest = state.latest_frame.write().await;
                 *latest = Some(frame.clone());
@@ -334,10 +347,8 @@ async fn broadcast_frame(state: &Arc<AppState>, frame_seq: u64, frame: Frame) {
 async fn broadcast_message(state: &Arc<AppState>, msg: WsServerMsg) {
     match serde_json::to_string(&msg) {
         Ok(json) => {
-            let _ = state.broadcast_tx.send(Broadcast::Frame(BroadcastFrame {
-                frame_seq: None,
-                json: Arc::<str>::from(json),
-            }));
+            let frame = BroadcastFrame::new(None, json);
+            let _ = state.broadcast_tx.send(Broadcast::Frame(frame));
         }
         Err(err) => {
             tracing::warn!(error = %err, "failed to serialize websocket message");
@@ -521,13 +532,7 @@ async fn handle_ws(mut socket: WebSocket, state: Arc<AppState>) {
     // Send the latest frame so newly connected clients start from current state.
     if let Some(frame) = { state.latest_frame.read().await.clone() } {
         last_sent_frame_seq = frame.frame_seq;
-        if send_ws(
-            &mut socket,
-            Message::Text(frame.json.as_ref().to_owned().into()),
-        )
-        .await
-        .is_err()
-        {
+        if send_ws(&mut socket, frame.into_message()).await.is_err() {
             tracing::debug!("ws client disconnected during initial frame send");
             return;
         }
@@ -547,10 +552,7 @@ async fn handle_ws(mut socket: WebSocket, state: Arc<AppState>) {
                             continue;
                         }
                         last_sent_frame_seq = msg.frame_seq.or(last_sent_frame_seq);
-                        if send_ws(&mut socket, Message::Text(msg.json.as_ref().to_owned().into()))
-                            .await
-                            .is_err()
-                        {
+                        if send_ws(&mut socket, msg.into_message()).await.is_err() {
                             tracing::debug!("ws client disconnected during broadcast send");
                             break;
                         }
@@ -566,10 +568,7 @@ async fn handle_ws(mut socket: WebSocket, state: Arc<AppState>) {
                                 continue;
                             }
                             last_sent_frame_seq = frame.frame_seq.or(last_sent_frame_seq);
-                            if send_ws(&mut socket, Message::Text(frame.json.as_ref().to_owned().into()))
-                                .await
-                                .is_err()
-                            {
+                            if send_ws(&mut socket, frame.into_message()).await.is_err() {
                                 tracing::debug!("ws client disconnected during lag recovery send");
                                 break;
                             }
@@ -1188,6 +1187,35 @@ mod tests {
             json["packets"].as_array().unwrap().len(),
             MAX_PENDING_PACKETS
         );
+    }
+
+    #[tokio::test]
+    async fn ws_subscribers_share_the_cached_frame_payload() {
+        let state = test_state(None);
+        let subscribers = [
+            state.broadcast_tx.subscribe(),
+            state.broadcast_tx.subscribe(),
+        ];
+        let frame = Frame {
+            frame_seq: 1,
+            tick: test_tick(1),
+            packets: Vec::new(),
+            alerts: Vec::new(),
+        };
+        let expected = serde_json::to_string(&WsServerMsg::Frame(frame.clone())).unwrap();
+        broadcast_frame(&state, 1, frame).await;
+
+        let cached = state.latest_frame.read().await.clone().unwrap();
+        for mut subscriber in subscribers {
+            let Broadcast::Frame(frame) = subscriber.try_recv().unwrap() else {
+                panic!("expected a frame");
+            };
+            let Message::Text(text) = frame.into_message() else {
+                panic!("expected a text message");
+            };
+            assert_eq!(text.as_str(), expected);
+            assert_eq!(text.as_ptr(), cached.json.as_ptr());
+        }
     }
 
     #[tokio::test]

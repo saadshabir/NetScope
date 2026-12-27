@@ -163,29 +163,23 @@ fn unix_secs_now() -> f64 {
 }
 
 fn flush_expired_flows(
-    sinks: &mut sinks::ExpiredFlowSinks,
+    sinks: &mut sinks::OutputSinks,
     events: &mut Vec<flow::ExpiredFlowEvent>,
-) -> Result<(), std::io::Error> {
+) -> std::io::Result<()> {
+    flush_batch(events, |batch| sinks.write_expired_flows(batch))
+}
+
+fn flush_batch<T>(
+    events: &mut Vec<T>,
+    write: impl FnOnce(&[T]) -> std::io::Result<()>,
+) -> std::io::Result<()> {
     if events.is_empty() {
         return Ok(());
     }
-    let drained = std::mem::take(events);
-    sinks.write_events(&drained)
-}
-
-fn flush_expired_flows_accounted(
-    output_sinks: &mut sinks::OutputSinks,
-    events: &mut Vec<flow::ExpiredFlowEvent>,
-    accounting: &mut RunAccounting,
-) -> Result<(), Box<dyn std::error::Error>> {
-    match flush_expired_flows(&mut output_sinks.expired_flows, events) {
-        Ok(()) => Ok(()),
-        Err(err) => {
-            accounting.output_errors.extend(output_sinks.take_errors());
-            accounting.output_errors.push(err.to_string());
-            Err(Box::new(err))
-        }
-    }
+    let result = write(events);
+    // A surviving sink may already have written this batch. Never retry it at shutdown.
+    events.clear();
+    result
 }
 
 fn sync_flow_accounting(accounting: &mut RunAccounting, tracker: &flow::FlowTracker) {
@@ -296,11 +290,7 @@ pub(super) fn run_capture_inline(
                                 .alerts_emitted
                                 .saturating_add(alerts.len() as u64);
                             for alert in &alerts {
-                                if let Err(err) = output_sinks.write_alert(alert) {
-                                    accounting.output_errors.extend(output_sinks.take_errors());
-                                    accounting.output_errors.push(err.to_string());
-                                    return Err(Box::new(err));
-                                }
+                                output_sinks.write_alert(alert)?;
                                 println!("[alert] {}", alert.description);
                                 // Forward alerts to web dashboard
                                 #[cfg(feature = "dashboard")]
@@ -323,11 +313,7 @@ pub(super) fn run_capture_inline(
                                 &parsed,
                                 &mut expired_flow_events,
                             );
-                            flush_expired_flows_accounted(
-                                &mut output_sinks,
-                                &mut expired_flow_events,
-                                accounting,
-                            )?;
+                            flush_expired_flows(&mut output_sinks, &mut expired_flow_events)?;
                         } else {
                             flow_tracker.observe(timestamp, wire_len, &parsed);
                         }
@@ -382,11 +368,7 @@ pub(super) fn run_capture_inline(
                     last_expire_check_ts = watermark;
                     if emit_expired_flows {
                         flow_tracker.maybe_expire_collect(watermark, &mut expired_flow_events);
-                        flush_expired_flows_accounted(
-                            &mut output_sinks,
-                            &mut expired_flow_events,
-                            accounting,
-                        )?;
+                        flush_expired_flows(&mut output_sinks, &mut expired_flow_events)?;
                     } else {
                         flow_tracker.maybe_expire(watermark);
                     }
@@ -399,11 +381,7 @@ pub(super) fn run_capture_inline(
                     last_expire_check_ts = now_ts;
                     if emit_expired_flows {
                         flow_tracker.maybe_expire_collect(now_ts, &mut expired_flow_events);
-                        flush_expired_flows_accounted(
-                            &mut output_sinks,
-                            &mut expired_flow_events,
-                            accounting,
-                        )?;
+                        flush_expired_flows(&mut output_sinks, &mut expired_flow_events)?;
                     } else {
                         flow_tracker.maybe_expire(now_ts);
                     }
@@ -489,14 +467,12 @@ pub(super) fn run_capture_inline(
 
     let export_flows =
         super::should_export_flows(&config.output, savefile.as_deref(), capture_result.is_ok());
-    let mut final_error = capture_result.err().map(|err| err.to_string());
+    let mut final_error = capture_result.err();
     if offline && let Some(now) = capture_watermark {
         flow_tracker.expire_at(now, emit_expired_flows.then_some(&mut expired_flow_events));
     }
-    if let Err(err) =
-        flush_expired_flows_accounted(&mut output_sinks, &mut expired_flow_events, accounting)
-    {
-        final_error.get_or_insert_with(|| err.to_string());
+    if let Err(err) = flush_expired_flows(&mut output_sinks, &mut expired_flow_events) {
+        final_error.get_or_insert_with(|| err.into());
     }
     sync_flow_accounting(accounting, &flow_tracker);
     accounting.anomaly_saturation = anomaly_detector.saturation();
@@ -517,6 +493,7 @@ pub(super) fn run_capture_inline(
         );
         slot.send(web::messages::CaptureEvent::Tick(tick));
     }
+    // Each sink records its own contextual errors, even when capture stops early.
     accounting.output_errors.extend(output_sinks.take_errors());
 
     if let Err(err) = flush_savefile(&mut savefile) {
@@ -524,15 +501,40 @@ pub(super) fn run_capture_inline(
         accounting
             .output_errors
             .push(format!("pcap flush error: {err}"));
-        final_error.get_or_insert_with(|| err.to_string());
+        final_error.get_or_insert_with(|| err.into());
     }
 
     if export_flows {
         super::export_flows(&config.output, &flow_tracker.snapshot(), accounting);
     }
 
-    if let Some(err) = final_error {
-        return Err(std::io::Error::other(err).into());
+    final_error.map_or(Ok(()), Err)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::flush_batch;
+    use std::io::ErrorKind;
+
+    #[test]
+    fn failed_batch_keeps_capacity_without_replaying_events_on_shutdown() {
+        let mut events = vec![1, 2];
+        let capacity = events.capacity();
+        let err = flush_batch(&mut events, |batch| {
+            assert_eq!(batch, [1, 2]);
+            Err(ErrorKind::BrokenPipe.into())
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::BrokenPipe);
+        assert!(events.is_empty());
+        assert_eq!(events.capacity(), capacity);
+        events.push(3);
+        flush_batch(&mut events, |batch| {
+            assert_eq!(batch, [3]);
+            Ok(())
+        })
+        .unwrap();
+        assert!(events.is_empty());
+        assert_eq!(events.capacity(), capacity);
     }
-    Ok(())
 }
