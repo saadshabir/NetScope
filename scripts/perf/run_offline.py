@@ -10,8 +10,6 @@ import json
 import math
 import os
 import platform
-import queue
-import random
 import re
 import select
 import shutil
@@ -25,7 +23,7 @@ import sys
 import tempfile
 import threading
 import time
-import uuid
+from collections.abc import Iterator
 from contextlib import ExitStack
 from datetime import datetime, timezone
 from pathlib import Path
@@ -212,29 +210,34 @@ def _sysctl(name: str) -> str | None:
     return command_output(["/usr/sbin/sysctl", "-n", name]) or command_output(["sysctl", "-n", name])
 
 
-def _cpu_model() -> str | None:
+def _cpu_model(cpuinfo: Path = Path("/proc/cpuinfo")) -> str | None:
     if sys.platform == "darwin":
         return _sysctl("machdep.cpu.brand_string") or _sysctl("hw.model")
-    cpuinfo = Path("/proc/cpuinfo")
-    if cpuinfo.is_file():
-        for line in cpuinfo.read_text(errors="replace").splitlines():
-            if line.lower().startswith(("model name", "hardware", "processor")):
-                _, _, value = line.partition(":")
-                if value.strip():
-                    return value.strip()
-    return platform.processor() or None
+    try:
+        lines = cpuinfo.read_text(errors="replace").splitlines()
+    except OSError:
+        lines = []
+    fields: dict[str, str] = {}
+    for line in lines:
+        key, _, value = line.partition(":")
+        key, value = key.strip().lower(), value.strip()
+        if key == "model name" and value:
+            return value
+        if key in ("processor", "hardware") and value and not value.isdecimal():
+            fields.setdefault(key, value)
+    return fields.get("processor") or fields.get("hardware") or platform.processor() or None
 
 
 def _memory_total_bytes() -> int | None:
     if sys.platform == "darwin":
         value = _sysctl("hw.memsize")
         return int(value) if value and value.isdigit() else None
-    meminfo = Path("/proc/meminfo")
-    if meminfo.is_file():
-        match = re.search(r"^MemTotal:\s+(\d+)\s+kB", meminfo.read_text(), re.MULTILINE)
-        if match:
-            return int(match.group(1)) * 1024
-    return None
+    try:
+        meminfo = Path("/proc/meminfo").read_text()
+    except OSError:
+        return None
+    match = re.search(r"^MemTotal:\s+(\d+)\s+kB", meminfo, re.MULTILINE)
+    return int(match.group(1)) * 1024 if match else None
 
 
 def _physical_core_count() -> int | None:
@@ -248,7 +251,7 @@ def _physical_core_count() -> int | None:
     return None
 
 
-def _power_state() -> dict[str, str | None]:
+def _power_state(sys_root: Path = Path("/sys")) -> dict[str, str | None]:
     if sys.platform == "darwin":
         custom = command_output(["/usr/bin/pmset", "-g", "custom"])
         low_power: str | None = None
@@ -261,15 +264,18 @@ def _power_state() -> dict[str, str | None]:
             "low_power_mode_values_from_power_profiles": low_power or "unavailable",
             "cpu_governor": "unavailable on macOS",
         }
-    governors = sorted(Path("/sys/devices/system/cpu").glob("cpu0/cpufreq/scaling_governor"))
-    governor = None
-    if governors:
+
+    def read_value(path: Path) -> str | None:
         try:
-            governor = governors[0].read_text().strip()
+            return path.read_text(errors="replace").strip() or None
         except OSError:
-            pass
+            return None
+
+    governor = read_value(sys_root / "devices/system/cpu/cpu0/cpufreq/scaling_governor")
+    supplies = sys_root / "class/power_supply"
+    types = sorted({value for path in supplies.glob("*/type") if (value := read_value(path))})
     return {
-        "source": command_output(["sh", "-c", "for p in /sys/class/power_supply/*/type; do test -r \"$p\" && read \"$p\"; done"]),
+        "source": ", ".join(types) or None,
         "low_power_mode": None,
         "cpu_governor": governor or "unavailable",
     }
@@ -356,8 +362,6 @@ def parse_time_output(text: str, adapter: str) -> dict[str, Any]:
         system_seconds = float(match.group(1)) if match else None
 
     rss = re.search(r"maximum resident set size \(kbytes\):\s*(\d+)", text, re.IGNORECASE)
-    if not rss:
-        rss = re.search(r"Maximum resident set size \(kbytes\):\s*(\d+)", text, re.IGNORECASE)
     peak_rss_bytes = int(rss.group(1)) * 1024 if rss else None
 
     wall = None
@@ -373,10 +377,6 @@ def parse_time_output(text: str, adapter: str) -> dict[str, Any]:
                 wall = float(parts[0])
         except ValueError:
             wall = None
-    if wall is None and adapter == "macos-bsd-time-l":
-        real = re.search(r"^\s*([0-9.]+) real$", text, re.MULTILINE)
-        if real:
-            wall = float(real.group(1))
 
     return {
         "user_cpu_seconds": user_seconds,
@@ -438,16 +438,6 @@ def reserve_local_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
         listener.bind(("127.0.0.1", 0))
         return int(listener.getsockname()[1])
-
-
-def _recv_exact(sock: socket.socket, length: int) -> bytes:
-    chunks = bytearray()
-    while len(chunks) < length:
-        chunk = sock.recv(length - len(chunks))
-        if not chunk:
-            raise ConnectionError("dashboard websocket closed during a frame")
-        chunks.extend(chunk)
-    return bytes(chunks)
 
 
 def _client_control_frame(opcode: int, payload: bytes) -> bytes:
@@ -1319,6 +1309,12 @@ def default_output_dir() -> Path:
     return ROOT / "docs" / "benchmarks" / f"offline-{stamp}"
 
 
+def repetitions(warmups: int, measured: int) -> Iterator[tuple[str, int]]:
+    for phase, count in (("warmup", warmups), ("measured", measured)):
+        for index in range(1, count + 1):
+            yield phase, index
+
+
 def run_benchmarks(args: argparse.Namespace) -> int:
     if args.repetitions < 5:
         raise RuntimeError("benchmark runs require at least five measured repetitions")
@@ -1363,7 +1359,7 @@ def run_benchmarks(args: argparse.Namespace) -> int:
     records: list[dict[str, Any]] = []
     manifests: dict[tuple[str, int], dict[str, Any]] = {}
     trace_paths: dict[tuple[str, int], Path] = {}
-    tasks: list[tuple[dict[str, Any], Path, dict[str, Any], Path, int | None]] = []
+    tasks: list[tuple[dict[str, Any], int]] = []
 
     with tempfile.TemporaryDirectory(prefix="netscope-offline-bench-") as temporary_name:
         temporary_dir = Path(temporary_name)
@@ -1383,31 +1379,21 @@ def run_benchmarks(args: argparse.Namespace) -> int:
                 trace_paths[key] = trace_path
 
         for workload in WORKLOADS:
-            for mode, worker_count in [("inline", None)]:
-                task = _make_task(workload, mode, worker_count)
-                task["scenario_id"] += f"-n{args.packets}"
-                config_path, port = workload_config(task, config_dir)
-                tasks.append((task, trace_paths[(workload, args.packets)], manifests[(workload, args.packets)], config_path, port))
+            tasks.append((_make_task(workload, "inline", None), args.packets))
             if workload != ANALYSIS_HEAVY:
                 for worker_count in args.workers:
-                    task = _make_task(workload, "pipeline", worker_count)
-                    task["scenario_id"] += f"-n{args.packets}"
-                    config_path, port = workload_config(task, config_dir)
-                    tasks.append((task, trace_paths[(workload, args.packets)], manifests[(workload, args.packets)], config_path, port))
+                    tasks.append((_make_task(workload, "pipeline", worker_count), args.packets))
 
         if args.dashboard:
             dashboard_count = args.dashboard_packets
-            manifest = manifests[("high-cardinality", dashboard_count)]
-            trace = trace_paths[("high-cardinality", dashboard_count)]
             for dashboard in (False, True):
                 task = _make_task("high-cardinality", "pipeline", 4, dashboard=dashboard)
                 task["scenario_id"] = (
-                    f"high-cardinality-dashboard-control-pipeline-w4-n{dashboard_count}"
+                    "high-cardinality-dashboard-control-pipeline-w4"
                     if not dashboard
-                    else f"high-cardinality-dashboard-websocket-pipeline-w4-n{dashboard_count}"
+                    else "high-cardinality-dashboard-websocket-pipeline-w4"
                 )
-                config_path, port = workload_config(task, config_dir)
-                tasks.append((task, trace, manifest, config_path, port))
+                tasks.append((task, dashboard_count))
 
         total_groups = len(tasks)
         total_invocations = total_groups * (args.warmups + args.repetitions)
@@ -1415,29 +1401,22 @@ def run_benchmarks(args: argparse.Namespace) -> int:
         print(f"Source {source_before['commit']} dirty={source_before['dirty']} fingerprint={source_before['source_tree_sha256']}")
         print(f"Running {total_groups} scenarios: {args.warmups} warm-up + {args.repetitions} measured each ({total_invocations} app runs).")
 
-        for index, (task, trace, manifest, config_path, initial_port) in enumerate(tasks, start=1):
-            port = initial_port
-            if task["dashboard"]:
-                # Avoid reusing an ephemeral port for warm-up and measured runs.
-                port = reserve_local_port()
-                web = {"port": port, "tick_ms": 33}
-                write_config(config_path, anomalies=False, web=web)
-            else:
-                write_config(config_path, anomalies=task["anomalies"], web=None)
+        for index, (task, packet_count) in enumerate(tasks, start=1):
+            task["scenario_id"] += f"-n{packet_count}"
+            key = (task["workload"], packet_count)
             print(f"[{index}/{total_groups}] {task['scenario_id']}")
-            for repetition in range(1, args.warmups + 1):
-                # The same task config and trace are used for warm-up and measurement.
-                run_task = dict(task)
-                if run_task["dashboard"]:
-                    port = reserve_local_port()
-                    write_config(config_path, anomalies=False, web={"port": port, "tick_ms": 33})
+            baseline_signature: tuple[Any, ...] | None = None
+            config_path = None
+            for phase, repetition in repetitions(args.warmups, args.repetitions):
+                if config_path is None or task["dashboard"]:
+                    config_path, port = workload_config(task, config_dir)
                 record = _run_task(
-                    run_task,
-                    phase="warmup",
+                    task,
+                    phase=phase,
                     repetition=repetition,
                     binary=binary,
-                    trace_path=trace,
-                    manifest=manifest,
+                    trace_path=trace_paths[key],
+                    manifest=manifests[key],
                     config_path=config_path,
                     port=port,
                     output_root=output_root,
@@ -1449,35 +1428,13 @@ def run_benchmarks(args: argparse.Namespace) -> int:
                     binary_sha=binary_sha,
                 )
                 records.append(record)
-            baseline_signature: tuple[Any, ...] | None = None
-            for repetition in range(1, args.repetitions + 1):
-                run_task = dict(task)
-                if run_task["dashboard"]:
-                    port = reserve_local_port()
-                    write_config(config_path, anomalies=False, web={"port": port, "tick_ms": 33})
-                record = _run_task(
-                    run_task,
-                    phase="measured",
-                    repetition=repetition,
-                    binary=binary,
-                    trace_path=trace,
-                    manifest=manifest,
-                    config_path=config_path,
-                    port=port,
-                    output_root=output_root,
-                    artifact_root=output_root,
-                    adapter=adapter,
-                    adapter_name=adapter_name,
-                    timeout=args.timeout_seconds,
-                    source=source_before,
-                    binary_sha=binary_sha,
-                )
+                if phase == "warmup":
+                    continue
                 signature = _record_signature(record)
                 if baseline_signature is None:
                     baseline_signature = signature
                 elif signature != baseline_signature:
                     raise RuntimeError(f"deterministic summary changed between repetitions of {task['scenario_id']}")
-                records.append(record)
                 print(
                     f"  repetition {repetition}: "
                     f"{record['metrics']['packet_throughput_per_second']:,.0f} packets/s, "

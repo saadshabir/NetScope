@@ -930,6 +930,29 @@ mod tests {
     }
 
     #[test]
+    fn cumulative_ack_preserves_minimum_rtt_with_backward_timestamps() {
+        use FlowDirection::{AtoB, BtoA};
+
+        let mut entry = FlowEntry::new(0.0, FlowProtocol::Tcp);
+        entry.observe_tcp(0.0, AtoB, 1, None, 1, true, true, true);
+        entry.observe_tcp(0.5, BtoA, 1, Some(2), 0, true, true, true);
+
+        // Sequence numbers advance while capture time goes backwards.
+        // The cumulative ACK yields 100 ms then 300 ms after the initial 500 ms.
+        entry.observe_tcp(1.9, AtoB, 2, None, 1, true, true, true);
+        entry.observe_tcp(1.7, AtoB, 3, None, 1, true, true, true);
+        entry.observe_tcp(2.0, BtoA, 1, Some(4), 0, true, true, true);
+        assert_eq!(entry.rtt_samples, 3);
+        assert!((entry.rtt_min_ms.unwrap() - 100.0).abs() < 1e-6);
+        assert!((entry.rtt_last_ms.unwrap() - 300.0).abs() < 1e-6);
+        assert!((entry.rtt_ewma_ms.unwrap() - 431.25).abs() < 1e-6);
+
+        entry.observe_tcp(2.1, AtoB, 4, None, 1, true, true, true);
+        entry.observe_tcp(2.6, BtoA, 1, Some(5), 0, true, true, true);
+        assert!((entry.rtt_min_ms.unwrap() - 100.0).abs() < 1e-6);
+    }
+
+    #[test]
     fn flow_direction_tcp_state_sequence_observations_and_timestamp_gap_are_consistent() {
         let client = [10, 0, 0, 1];
         let server = [10, 0, 0, 2];

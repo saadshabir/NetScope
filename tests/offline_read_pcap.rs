@@ -1,5 +1,6 @@
-use std::fs::File;
-use std::io::Write;
+mod common;
+
+use common::{rotation_command, run_netscope};
 use std::path::Path;
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -91,28 +92,14 @@ fn output_aliases_and_rotated_input_are_rejected_before_creation() {
     ));
     std::fs::copy(&input, &segment).unwrap();
     let original = std::fs::read(&segment).unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_netscope"))
-        .arg("--read-pcap")
-        .arg(&segment)
-        .arg("--write-pcap")
-        .arg(&base)
-        .args(["--write-pcap-rotate-mb", "1", "--write-pcap-max-files", "1"])
-        .output()
-        .unwrap();
+    let output = rotation_command(&segment, &base, 1).output().unwrap();
     assert!(!output.status.success());
     assert_eq!(std::fs::read(&segment).unwrap(), original);
     assert!(!base.exists());
     // The source may have a different filename but share a retained segment's inode.
     std::fs::remove_file(&segment).unwrap();
     std::fs::hard_link(&input, &segment).unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_netscope"))
-        .arg("--read-pcap")
-        .arg(&input)
-        .arg("--write-pcap")
-        .arg(&base)
-        .args(["--write-pcap-rotate-mb", "1", "--write-pcap-max-files", "1"])
-        .output()
-        .unwrap();
+    let output = rotation_command(&input, &base, 1).output().unwrap();
     assert!(!output.status.success());
     assert_eq!(std::fs::read(&input).unwrap(), original);
     std::fs::remove_file(segment).unwrap();
@@ -131,12 +118,7 @@ fn rotated_outputs_reject_symlinks_into_future_segments() {
     ));
     let export_alias = temp_path("rotation-symlink-export");
     std::os::unix::fs::symlink(&future_segment, &export_alias).unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_netscope"))
-        .arg("--read-pcap")
-        .arg(&input)
-        .arg("--write-pcap")
-        .arg(&base)
-        .args(["--write-pcap-rotate-mb", "1", "--write-pcap-max-files", "1"])
+    let output = rotation_command(&input, &base, 1)
         .arg("--export-json")
         .arg(&export_alias)
         .output()
@@ -151,14 +133,7 @@ fn rotated_outputs_reject_symlinks_into_future_segments() {
     ));
     std::os::unix::fs::symlink(&input, &segment).unwrap();
     let original = std::fs::read(&input).unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_netscope"))
-        .arg("--read-pcap")
-        .arg(&input)
-        .arg("--write-pcap")
-        .arg(&base)
-        .args(["--write-pcap-rotate-mb", "1", "--write-pcap-max-files", "1"])
-        .output()
-        .unwrap();
+    let output = rotation_command(&input, &base, 1).output().unwrap();
     assert!(!output.status.success());
     assert_eq!(std::fs::read(&input).unwrap(), original);
     std::fs::remove_file(segment).unwrap();
@@ -167,49 +142,7 @@ fn rotated_outputs_reject_symlinks_into_future_segments() {
 }
 
 fn write_test_pcap(path: &Path, linktype: u32, packet: &[u8]) {
-    let mut file = File::create(path).expect("failed to create temp pcap");
-
-    // pcap global header (little-endian, microsecond resolution)
-    let mut header = Vec::with_capacity(24);
-    header.extend_from_slice(&0xa1b2c3d4u32.to_le_bytes());
-    header.extend_from_slice(&2u16.to_le_bytes()); // major
-    header.extend_from_slice(&4u16.to_le_bytes()); // minor
-    header.extend_from_slice(&0i32.to_le_bytes()); // thiszone
-    header.extend_from_slice(&0u32.to_le_bytes()); // sigfigs
-    header.extend_from_slice(&65535u32.to_le_bytes()); // snaplen
-    header.extend_from_slice(&linktype.to_le_bytes());
-    file.write_all(&header)
-        .expect("failed to write pcap header");
-
-    // pcap packet record header
-    file.write_all(&1u32.to_le_bytes()) // ts_sec
-        .expect("failed to write ts_sec");
-    file.write_all(&123u32.to_le_bytes()) // ts_usec
-        .expect("failed to write ts_usec");
-    file.write_all(&(packet.len() as u32).to_le_bytes()) // incl_len
-        .expect("failed to write incl_len");
-    file.write_all(&(packet.len() as u32).to_le_bytes()) // orig_len
-        .expect("failed to write orig_len");
-    file.write_all(packet).expect("failed to write packet");
-    file.flush().expect("failed to flush pcap file");
-}
-
-fn write_empty_test_pcap(path: &Path, linktype: u32) {
-    let mut file = File::create(path).expect("failed to create empty temp pcap");
-    file.write_all(&0xa1b2c3d4u32.to_le_bytes())
-        .expect("failed to write magic");
-    file.write_all(&2u16.to_le_bytes())
-        .expect("failed to write version major");
-    file.write_all(&4u16.to_le_bytes())
-        .expect("failed to write version minor");
-    file.write_all(&0i32.to_le_bytes())
-        .expect("failed to write thiszone");
-    file.write_all(&0u32.to_le_bytes())
-        .expect("failed to write sigfigs");
-    file.write_all(&65535u32.to_le_bytes())
-        .expect("failed to write snaplen");
-    file.write_all(&linktype.to_le_bytes())
-        .expect("failed to write linktype");
+    common::write_pcap(path, linktype, packet, 1, 123);
 }
 
 fn make_ipv4_packet() -> Vec<u8> {
@@ -267,25 +200,7 @@ fn make_loopback_null_packet() -> Vec<u8> {
     packet
 }
 
-fn make_raw_ip_packet() -> Vec<u8> {
-    make_ipv4_packet()
-}
-
-fn run_netscope(args: &[&str]) -> std::process::Output {
-    let bin = env!("CARGO_BIN_EXE_netscope");
-    Command::new(bin)
-        .args(args)
-        .output()
-        .expect("failed to run netscope binary")
-}
-
-fn run_read_pcap_test(
-    name: &str,
-    linktype: u32,
-    packet: &[u8],
-    extra_args: &[&str],
-    expect_parse_errors_zero: bool,
-) {
+fn run_read_pcap_test(name: &str, linktype: u32, packet: &[u8], pipeline: bool) {
     let pcap_path = temp_path(name);
     write_test_pcap(&pcap_path, linktype, packet);
 
@@ -293,7 +208,10 @@ fn run_read_pcap_test(
         .to_str()
         .expect("temp pcap path must be valid utf-8 for cli");
     let mut args = vec!["--read-pcap", pcap_path_str, "--count", "1", "--quiet"];
-    args.extend_from_slice(extra_args);
+    if pipeline {
+        // A nonzero --workers would enable pipeline mode on its own.
+        args.push("--pipeline");
+    }
     let output = run_netscope(&args);
 
     if let Err(err) = std::fs::remove_file(&pcap_path) {
@@ -310,74 +228,87 @@ fn run_read_pcap_test(
         String::from_utf8_lossy(&output.stderr)
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(
-        stdout.contains("Packets captured:  1"),
-        "stdout was: {}",
+    let counter = |label: &str| {
         stdout
-    );
-
-    if expect_parse_errors_zero {
-        assert!(
-            stdout.contains("Packet parse errors: 0"),
-            "stdout was: {}",
-            stdout
+            .lines()
+            .filter_map(|line| line.trim().split_once(':'))
+            .find_map(|(key, value)| (key == label).then(|| value.trim()))
+    };
+    for (label, expected) in [
+        ("Packets captured", "1"),
+        ("Packets classified", "1"),
+        ("Network headers", "1"),
+        ("Transport headers", "1"),
+        ("Packet parse errors", "0"),
+        ("Malformed transport", "0"),
+        ("Unsupported packets", "0"),
+    ] {
+        assert_eq!(
+            counter(label),
+            Some(expected),
+            "{label} in {name}: {stdout}"
         );
     }
+    assert_eq!(
+        counter("Worker processed"),
+        pipeline.then_some("1"),
+        "{stdout}"
+    );
 }
 
 #[test]
 fn read_pcap_inline_mode() {
     let packet = make_ethernet_packet();
-    run_read_pcap_test("inline", 1, &packet, &[], true);
+    run_read_pcap_test("inline", 1, &packet, false);
 }
 
 #[test]
 fn read_pcap_pipeline_mode() {
     let packet = make_ethernet_packet();
-    run_read_pcap_test("pipeline", 1, &packet, &["--pipeline"], false);
+    run_read_pcap_test("pipeline", 1, &packet, true);
 }
 
 #[test]
 fn read_pcap_inline_linux_sll_mode() {
     let packet = make_linux_sll_packet();
-    run_read_pcap_test("inline-sll", 113, &packet, &[], true);
+    run_read_pcap_test("inline-sll", 113, &packet, false);
 }
 
 #[test]
 fn read_pcap_inline_loopback_null_mode() {
     let packet = make_loopback_null_packet();
-    run_read_pcap_test("inline-null", 0, &packet, &[], true);
+    run_read_pcap_test("inline-null", 0, &packet, false);
 }
 
 #[test]
 fn read_pcap_inline_raw_ip_mode() {
-    let packet = make_raw_ip_packet();
-    run_read_pcap_test("inline-raw", 101, &packet, &[], true);
+    let packet = make_ipv4_packet();
+    run_read_pcap_test("inline-raw", 101, &packet, false);
 }
 
 #[test]
 fn read_pcap_pipeline_linux_sll_mode() {
     let packet = make_linux_sll_packet();
-    run_read_pcap_test("pipeline-sll", 113, &packet, &["--pipeline"], false);
+    run_read_pcap_test("pipeline-sll", 113, &packet, true);
 }
 
 #[test]
 fn read_pcap_pipeline_loopback_null_mode() {
     let packet = make_loopback_null_packet();
-    run_read_pcap_test("pipeline-null", 0, &packet, &["--pipeline"], false);
+    run_read_pcap_test("pipeline-null", 0, &packet, true);
 }
 
 #[test]
 fn read_pcap_pipeline_raw_ip_mode() {
-    let packet = make_raw_ip_packet();
-    run_read_pcap_test("pipeline-raw", 101, &packet, &["--pipeline"], false);
+    let packet = make_ipv4_packet();
+    run_read_pcap_test("pipeline-raw", 101, &packet, true);
 }
 
 #[test]
 fn summary_json_accounts_for_zero_packet_offline_run() {
     let pcap_path = temp_path("empty-summary");
     let summary_path = pcap_path.with_extension("json");
-    write_empty_test_pcap(&pcap_path, 1);
+    common::write_pcap(&pcap_path, 1, &[], 0, 0);
 
     let output = run_netscope(&[
         "--read-pcap",
@@ -406,9 +337,9 @@ fn summary_json_accounts_for_zero_packet_offline_run() {
     assert_eq!(summary["transport_parse_errors"], 0);
     assert_eq!(summary["unsupported_packets"], 0);
     assert!(summary["elapsed_wall_seconds"].as_f64().unwrap() >= 0.0);
-    assert!(summary["kernel_drops"].is_null());
-    assert!(summary["interface_drops"].is_null());
-    assert!(summary["dispatch_drops"].is_null());
+    for key in ["kernel_drops", "interface_drops", "dispatch_drops"] {
+        assert_eq!(summary.get(key), Some(&serde_json::Value::Null), "{key}");
+    }
 
     let _ = std::fs::remove_file(pcap_path);
     let _ = std::fs::remove_file(summary_path);

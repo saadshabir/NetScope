@@ -11,7 +11,6 @@ import random
 import struct
 from collections import Counter
 from pathlib import Path
-from typing import BinaryIO
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -23,6 +22,8 @@ PCAP_GLOBAL_HEADER = struct.pack("<IHHIIII", 0xA1B2C3D4, 2, 4, 0, 0, 65535, 1)
 DEST_MAC = bytes.fromhex("020000000001")
 SRC_MAC = bytes.fromhex("020000000002")
 DESTINATION = ipaddress.IPv4Address("203.0.113.1")
+STEADY_SOURCE = ipaddress.IPv4Address("198.18.0.1")
+PAYLOAD_CYCLE = bytes(range(256))
 
 WORKLOADS = {
     "steady-flow": "Small TCP packets repeatedly update one established flow.",
@@ -79,6 +80,15 @@ def _ipv4_frame(
     return DEST_MAC + SRC_MAC + struct.pack("!H", 0x0800) + ip_header + transport
 
 
+def _payload(ident: int, length: int) -> bytes:
+    """Start at the low byte of the packet ID and wrap every 256 bytes."""
+    if length <= 0:
+        return b""
+    start = ident & 0xFF
+    end = start + length
+    return (PAYLOAD_CYCLE * ((end + 255) // 256))[start:end]
+
+
 def _tcp_frame(
     source: ipaddress.IPv4Address,
     source_port: int,
@@ -89,7 +99,7 @@ def _tcp_frame(
     flags: int,
     payload_length: int = 0,
 ) -> bytes:
-    payload = bytes((ident + offset) & 0xFF for offset in range(payload_length))
+    payload = _payload(ident, payload_length)
     tcp_header = struct.pack(
         "!HHIIHHHH",
         source_port,
@@ -116,7 +126,7 @@ def _udp_frame(
     frame_length: int,
 ) -> bytes:
     payload_length = max(0, frame_length - 14 - 20 - 8)
-    payload = bytes((ident + offset) & 0xFF for offset in range(payload_length))
+    payload = _payload(ident, payload_length)
     udp_header = struct.pack("!HHHH", source_port, destination_port, 8 + len(payload), 0)
     segment = udp_header + payload
     udp_header = udp_header[:6] + struct.pack(
@@ -131,7 +141,7 @@ def _icmp_frame(
     frame_length: int,
 ) -> bytes:
     payload_length = max(0, frame_length - 14 - 20 - 8)
-    payload = bytes((ident + offset) & 0xFF for offset in range(payload_length))
+    payload = _payload(ident, payload_length)
     icmp_header = struct.pack("!BBHHH", 8, 0, 0, ident & 0xFFFF, 1)
     icmp_header = icmp_header[:2] + struct.pack(
         "!H", _checksum(icmp_header + payload)
@@ -152,28 +162,27 @@ def _make_packet(
 ) -> tuple[bytes, str, tuple[int, int, int, int, int] | None]:
     if name == "steady-flow":
         frame = _tcp_frame(
-            ipaddress.IPv4Address("198.18.0.1"),
+            STEADY_SOURCE,
             51000,
             443,
             index,
             sequence=index * 2,
             flags=0x10,
         )
-        return frame, "tcp", (6, 0xC6120001, 51000, int(DESTINATION), 443)
+        return frame, "tcp", (6, int(STEADY_SOURCE), 51000, int(DESTINATION), 443)
 
     if name == "high-cardinality":
-        flow_id = index
+        source = _source_for(index)
+        source_port = 10000 + index % 50000
         frame = _tcp_frame(
-            _source_for(flow_id),
-            10000 + flow_id % 50000,
+            source,
+            source_port,
             443,
             index,
             sequence=index,
             flags=0x02,
         )
-        source = int(_source_for(flow_id))
-        source_port = 10000 + flow_id % 50000
-        return frame, "tcp", (6, source, source_port, int(DESTINATION), 443)
+        return frame, "tcp", (6, int(source), source_port, int(DESTINATION), 443)
 
     if name == "analysis-heavy":
         source_id = index % 20_000
@@ -228,14 +237,6 @@ def _make_packet(
         return frame, "udp", key
 
     return _icmp_frame(source, index, frame_length), "icmp", None
-
-
-def _write_packet(file: BinaryIO, frame: bytes, index: int, spacing_us: int) -> None:
-    timestamp_offset_us = index * spacing_us
-    seconds = BASE_TIMESTAMP + timestamp_offset_us // 1_000_000
-    microseconds = timestamp_offset_us % 1_000_000
-    file.write(struct.pack("<IIII", seconds, microseconds, len(frame), len(frame)))
-    file.write(frame)
 
 
 def generate_workload(

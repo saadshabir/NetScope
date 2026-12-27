@@ -18,7 +18,7 @@ flowchart LR
     AGG --> WEB
 ```
 
-Inline mode owns one flow table and one global anomaly detector. Pipeline mode routes both directions of a flow to the same worker, then merges worker summaries at shutdown. Offline reads block when queues fill, so file input is processed with backpressure. Live capture dispatch remains nonblocking; queue-full frames are counted as application dispatch drops. A capture PCAP is written before pipeline dispatch and can therefore contain frames absent from worker-side flows. Workers wait for space in the bounded aggregator queue when publishing expired flows or shutdown accounting. They drop a dashboard sample and its detail together when the queue is full.
+Inline mode owns one flow table and one global anomaly detector. Pipeline mode routes both directions of a flow to the same worker, then merges the last shutdown report from each worker. If a worker reports twice, the later counts and flow snapshot replace the earlier ones together. Offline reads block when queues fill, so file input is processed with backpressure. Live capture dispatch remains nonblocking; queue-full frames are counted as application dispatch drops. A capture PCAP is written before pipeline dispatch and can therefore contain frames absent from worker-side flows. Workers wait for space in the bounded aggregator queue when publishing expired flows or shutdown accounting. They drop a dashboard sample and its detail together when the queue is full.
 
 `flow.max_flows` is a total pipeline budget split among workers. A busy shard may evict flows while another has spare quota, and capacity is enforced before every new-flow insertion. A bounded second-chance clock evicts flows when a shard fills. Reusing a tuple after its inactivity timeout starts a new flow. If the budget is below the requested worker count, NetScope reduces the active worker count so each shard receives a positive quota.
 
@@ -42,6 +42,8 @@ DNS uses the UDP flow, reverse direction, transaction ID, and case-insensitive q
 
 Pending DNS transactions are eligible for matching for five seconds and are limited to 32 per flow and 4,096 per tracker. Inline mode has one tracker and pipeline mode has one per worker. The tracker uses a monotonic watermark for expiry and releases pending records on flow removal. Queries beyond either capacity limit are counted separately, even when the flow limit is disabled. DNS and TLS metadata are allocated only for flows with relevant observations, including in scale mode.
 
+When a sweep starts at capacity and leaves more than half the queries pending, the tracker builds a min-heap of timestamps and flow keys. This lets it check just the flows due for expiry as slots open. Replies and evictions can leave stale entries, so the tracker checks the current queries for each key before removing anything. It falls back to scans when pruning leaves at most 2,048 queries or a new entry would exceed 8,192 heap entries. See the [DNS replay comparison](performance.md#2026-12-27-offline-dns-expiry).
+
 TCP state, client direction, RTT, retransmission, and out-of-order fields are inferred from captured packets. They do not reconstruct a TCP byte stream. Capture-file support is limited by libpcap plus the link types above; classic PCAP is the checked-in and reproducible baseline. PCAPNG support is broader but has only a minimal single-interface Ethernet verification in the current evidence.
 
 The final run summary distinguishes frames read, packets parsed, network and transport headers recognized, parse errors, malformed transports, unsupported packets, flows, alerts, worker accounting, and drop sources. Unavailable counters are `null`, not zero. See [Reference](reference.md) for output contracts.
@@ -59,21 +61,33 @@ Each detector has a per-key cooldown. Expired observations and cooldowns are pru
 
 ## Dashboard and security
 
-The optional dashboard runs in a dedicated server thread and consumes inline updates or aggregated pipeline frames. It offers `/`, `/ws`, `/api/health`, and `/metrics`. Packet samples are capture-wide, while detail data is kept in a bounded ring buffer. `sample_rate = 0` disables packet samples without disabling stats or alerts. Chart.js is vendored so the dashboard works offline; keep its license alongside the asset.
+The optional dashboard runs in a dedicated server thread and consumes inline updates or aggregated pipeline frames. It offers `/`, `/ws`, `/api/health`, and `/metrics`. The server shares each serialized frame across subscribers and caches the latest frame for new or lagging clients. Packet sampling spans the capture, and the detail store keeps the newest sampled IDs up to its configured capacity. `sample_rate = 0` disables packet samples without disabling stats or alerts. Chart.js is vendored so the dashboard works offline. Keep its license alongside the asset.
 
 The server defaults to `127.0.0.1`. Host headers and browser origins must match configured dashboard endpoints, preventing foreign-origin WebSocket upgrades and DNS rebinding. Loopback names and the configured bind address are trusted by default; wildcard binds require explicit `web.allowed_origins` for remote hostnames or addresses. Native clients may omit Origin but still need a trusted Host. For remote access, enable TLS and authentication as shown in [Reference](reference.md#remote-dashboard). Basic auth covers every dashboard endpoint, including `/metrics` and the WebSocket handshake; without TLS, credentials travel over cleartext HTTP.
 
 ## Development checks
 
-The focused project gates are:
+[CI](../.github/workflows/ci.yml) runs formatting, fixture verification, Python tests and the Node dashboard tests once. The Node tests exercise the embedded script with a simulated clock and WebSocket.
 
 ```sh
 cargo fmt -- --check
+python3 scripts/generate_examples.py --check
+python3 -m unittest discover -s scripts/perf
+node --test scripts/smoke/dashboard.test.cjs
+```
+
+The optional [Chrome tests](../scripts/smoke/dashboard.browser.test.cjs) check keyboard focus, packet eviction and reconnects with synthetic WebSocket messages. The browser keeps the most recent 500 displayed packet rows and accepts a previously seen ID again after its row leaves the table or the connection resets.
+
+CI uses separate Cargo caches for the default and headless builds. Both run Clippy, tests, a release build and the workflow's rootless offline smoke check. Run the smoke check after each build because both write the same executable.
+
+```sh
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 cargo build --locked --release
-python3 scripts/generate_examples.py --check
-python3 -m unittest discover -s scripts/perf
+
+cargo clippy --locked --all-targets --no-default-features -- -D warnings
+cargo test --locked --no-default-features
+cargo build --locked --release --no-default-features
 ```
 
 Add coverage for observable behavior or a concrete regression risk. Keep long performance runs and privileged live replay outside ordinary CI.

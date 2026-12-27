@@ -1,5 +1,7 @@
 use ahash::AHashMap;
 use serde::Serialize;
+use std::cmp::Ordering;
+use std::collections::BinaryHeap;
 
 use super::{CompactFlowKey, FlowDirection, FlowProtocol, FlowSnapshot};
 use crate::protocol::{ParsedPacket, TransportHeader, dns, tls, udp::UDP_HEADER_LEN};
@@ -49,6 +51,31 @@ struct PendingQuery {
     ts: f64,
 }
 
+// Oldest first. Ties can be popped in either order because all due flows
+// are checked against the same capture watermark before admission.
+#[derive(Debug)]
+struct DnsExpiry {
+    ts: f64,
+    key: CompactFlowKey,
+}
+
+impl Ord for DnsExpiry {
+    fn cmp(&self, other: &Self) -> Ordering {
+        other.ts.total_cmp(&self.ts)
+    }
+}
+impl PartialOrd for DnsExpiry {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl PartialEq for DnsExpiry {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+impl Eq for DnsExpiry {}
+
 // Keep application metadata sparse so ordinary flows retain their compact entries.
 #[derive(Debug)]
 pub(super) struct ApplicationFlows {
@@ -57,6 +84,7 @@ pub(super) struct ApplicationFlows {
     pending: AHashMap<CompactFlowKey, Vec<PendingQuery>>,
     pending_count: usize,
     oldest_pending_ts: f64,
+    expiry: Option<BinaryHeap<DnsExpiry>>,
     watermark: f64,
     last_prune: f64,
 }
@@ -69,6 +97,7 @@ impl ApplicationFlows {
             pending: AHashMap::new(),
             pending_count: 0,
             oldest_pending_ts: f64::INFINITY,
+            expiry: None,
             watermark: f64::NEG_INFINITY,
             last_prune: f64::NEG_INFINITY,
         }
@@ -85,6 +114,28 @@ impl ApplicationFlows {
 
     fn prune_pending(&mut self) {
         self.last_prune = self.watermark;
+        if let Some(expiry) = &mut self.expiry {
+            while let Some(next) = expiry.peek()
+                && self.watermark - next.ts > DNS_TIMEOUT_SECS
+            {
+                // A response or eviction can leave a stale hint. Check live
+                // timestamps even if the tuple has since been reused.
+                let key = next.key;
+                expiry.pop();
+                if let Some(queries) = self.pending.get_mut(&key) {
+                    Self::prune_queries(queries, self.watermark, &mut self.pending_count);
+                    if queries.is_empty() {
+                        self.pending.remove(&key);
+                    }
+                }
+            }
+            self.oldest_pending_ts = expiry.peek().map_or(f64::INFINITY, |next| next.ts);
+            if self.pending_count <= MAX_PENDING_DNS / 2 {
+                self.expiry = None;
+            }
+            return;
+        }
+        let at_capacity = self.pending_count == MAX_PENDING_DNS;
         self.oldest_pending_ts = f64::INFINITY;
         self.pending.retain(|_, queries| {
             queries.retain(|query| {
@@ -97,6 +148,16 @@ impl ApplicationFlows {
             });
             !queries.is_empty()
         });
+
+        // At capacity, a steady stream of unanswered queries can otherwise
+        // trigger a full table sweep for each newly freed slot.
+        if at_capacity && self.pending_count > MAX_PENDING_DNS / 2 {
+            let mut entries = Vec::with_capacity(MAX_PENDING_DNS);
+            for (&key, queries) in &self.pending {
+                entries.extend(queries.iter().map(|query| DnsExpiry { ts: query.ts, key }));
+            }
+            self.expiry = Some(entries.into());
+        }
     }
 
     fn prune_queries(queries: &mut Vec<PendingQuery>, now: f64, count: &mut usize) {
@@ -213,6 +274,15 @@ impl ApplicationFlows {
             });
             self.pending_count += 1;
             self.oldest_pending_ts = self.oldest_pending_ts.min(ts);
+            if let Some(expiry) = &mut self.expiry {
+                if expiry.len() == 2 * MAX_PENDING_DNS {
+                    // Bound stale hints under churn. The lower bound remains
+                    // valid until the next sweep rebuilds the index.
+                    self.expiry = None;
+                } else {
+                    expiry.push(DnsExpiry { ts, key });
+                }
+            }
             stats.queries += 1;
             stats.unanswered_queries += 1;
         }
@@ -381,6 +451,71 @@ mod tests {
         assert_eq!(app.pending_count, 1);
         assert_eq!(app.dns[&next].queries, 1);
         assert_eq!(app.dns[&next].tracking_limit_hits, 0);
+    }
+
+    #[test]
+    fn dns_pressure_expires_late_queries_without_losing_reused_tuples() {
+        use FlowDirection::{AtoB, BtoA};
+
+        let mut app = ApplicationFlows::new();
+        let data = message(42, b"www", None);
+        let query = dns::DnsMessage::parse(&data).unwrap();
+        app.advance(2.0);
+        for i in 0..MAX_PENDING_DNS {
+            let ts = match i {
+                0 => 1.0,
+                1 => 1.25,
+                _ => 2.0,
+            };
+            app.observe_dns(key(40000 + i as u16), AtoB, ts, query);
+        }
+        app.advance(6.125);
+        assert!(app.expiry.is_some());
+        assert_eq!(app.pending_count, MAX_PENDING_DNS - 1);
+
+        let reused = key(40001);
+        let reply = message(42, b"www", Some(0));
+        app.observe_dns(reused, BtoA, 6.125, dns::DnsMessage::parse(&reply).unwrap());
+        app.observe_dns(reused, AtoB, 6.125, query);
+        let late = key(50000);
+        app.observe_dns(late, AtoB, 1.25, query);
+        assert_eq!(app.pending_count, MAX_PENDING_DNS);
+
+        let next = key(50001);
+        app.advance(6.25);
+        app.observe_dns(next, AtoB, 6.25, query);
+        assert_eq!(app.dns[&next].tracking_limit_hits, 1);
+        app.advance(6.375);
+        app.observe_dns(next, AtoB, 6.375, query);
+        assert_eq!(app.dns[&next].queries, 1);
+        assert!(!app.pending.contains_key(&late));
+        assert_eq!(app.pending[&reused][0].ts, 6.125);
+        assert_eq!(app.pending_count, MAX_PENDING_DNS);
+
+        app.advance(7.5);
+        assert_eq!(app.pending_count, 2);
+        assert!(app.expiry.is_none());
+    }
+
+    #[test]
+    fn dns_expiry_hints_stay_bounded_under_flow_churn() {
+        let mut app = ApplicationFlows::new();
+        let data = message(42, b"www", None);
+        let query = dns::DnsMessage::parse(&data).unwrap();
+        app.advance(1.0);
+        for i in 0..MAX_PENDING_DNS {
+            app.observe_dns(key(40000 + i as u16), FlowDirection::AtoB, 1.0, query);
+        }
+        app.advance(2.0);
+        assert!(app.expiry.is_some());
+        for _ in 0..=MAX_PENDING_DNS {
+            app.remove(key(40000), None);
+            app.observe_dns(key(40000), FlowDirection::AtoB, 2.0, query);
+        }
+        assert!(app.expiry.is_none());
+        app.advance(6.5);
+        assert_eq!(app.pending_count, 1);
+        assert!(app.pending.contains_key(&key(40000)));
     }
 
     #[test]

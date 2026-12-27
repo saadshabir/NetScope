@@ -1,5 +1,7 @@
+mod common;
+
+use common::{rotation_command, run_netscope};
 use std::fs::File;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -14,42 +16,8 @@ fn unique_temp_dir(name: &str) -> PathBuf {
     dir
 }
 
-fn write_test_pcap(path: &Path, linktype: u32, packet: &[u8], packet_count: u32) {
-    let mut file = File::create(path).expect("failed to create input pcap");
-
-    // pcap global header (little-endian, microsecond resolution)
-    file.write_all(&0xa1b2c3d4u32.to_le_bytes())
-        .expect("failed to write magic");
-    file.write_all(&2u16.to_le_bytes())
-        .expect("failed to write version major");
-    file.write_all(&4u16.to_le_bytes())
-        .expect("failed to write version minor");
-    file.write_all(&0i32.to_le_bytes())
-        .expect("failed to write thiszone");
-    file.write_all(&0u32.to_le_bytes())
-        .expect("failed to write sigfigs");
-    file.write_all(&65535u32.to_le_bytes())
-        .expect("failed to write snaplen");
-    file.write_all(&linktype.to_le_bytes())
-        .expect("failed to write linktype");
-
-    for i in 0..packet_count {
-        let ts_sec = 1u32.saturating_add(i);
-        let incl_len = packet.len() as u32;
-
-        file.write_all(&ts_sec.to_le_bytes())
-            .expect("failed to write ts_sec");
-        file.write_all(&0u32.to_le_bytes())
-            .expect("failed to write ts_usec");
-        file.write_all(&incl_len.to_le_bytes())
-            .expect("failed to write incl_len");
-        file.write_all(&incl_len.to_le_bytes())
-            .expect("failed to write orig_len");
-        file.write_all(packet)
-            .expect("failed to write packet payload");
-    }
-
-    file.flush().expect("failed to flush input pcap");
+fn write_ethernet_pcap(path: &Path, packet: &[u8], packet_count: u32) {
+    common::write_pcap(path, 1, packet, packet_count, 0);
 }
 
 fn make_large_ethernet_packet(payload_len: usize) -> Vec<u8> {
@@ -159,69 +127,31 @@ fn make_tcp_ethernet_packet(payload_len: usize) -> Vec<u8> {
     packet
 }
 
-fn run_netscope(args: &[&str]) -> std::process::Output {
-    let bin = env!("CARGO_BIN_EXE_netscope");
-    Command::new(bin)
-        .args(args)
-        .output()
-        .expect("failed to run netscope binary")
-}
-
 fn parse_rotation_index(path: &Path) -> Option<u64> {
     let name = path.file_name()?.to_string_lossy();
-    if !name.starts_with("capture.") || !name.ends_with(".pcap") {
-        return None;
-    }
     let middle = name.strip_prefix("capture.")?.strip_suffix(".pcap")?;
     middle.parse::<u64>().ok()
 }
 
-fn rotation_segment_path(base: &Path, index: u64) -> PathBuf {
-    let parent = base.parent().unwrap_or_else(|| Path::new(""));
-    let stem = base
-        .file_stem()
-        .or_else(|| base.file_name())
-        .and_then(|value| value.to_str())
-        .unwrap_or("capture");
-
-    parent.join(format!("{}.{:06}.pcap", stem, index))
-}
-
-fn run_rotation_retention_test(pipeline: bool) {
-    let dir = unique_temp_dir(if pipeline {
-        "pcap-rotation-pipeline"
-    } else {
-        "pcap-rotation-inline"
-    });
+fn run_rotation_retention_test(pipeline: bool, previous_segments: &[u64]) {
+    let mode = if pipeline { "pipeline" } else { "inline" };
+    let dir = unique_temp_dir(&format!("pcap-rotation-{mode}-{}", previous_segments.len()));
     let input = dir.join("input.pcap");
     let output_base = dir.join("capture.pcap");
-
-    let packet = make_large_ethernet_packet(4096);
-    write_test_pcap(&input, 1, &packet, 800);
-
-    let input_str = input
-        .to_str()
-        .expect("input path must be valid utf-8 for cli");
-    let output_str = output_base
-        .to_str()
-        .expect("output path must be valid utf-8 for cli");
-
-    let mut args = vec![
-        "--read-pcap",
-        input_str,
-        "--write-pcap",
-        output_str,
-        "--write-pcap-rotate-mb",
-        "1",
-        "--write-pcap-max-files",
-        "2",
-        "--quiet",
-    ];
-    if pipeline {
-        args.push("--pipeline");
+    for index in previous_segments {
+        File::create(dir.join(format!("capture.{index:06}.pcap")))
+            .expect("failed to create old segment");
     }
 
-    let output = run_netscope(&args);
+    let packet = make_large_ethernet_packet(4096);
+    write_ethernet_pcap(&input, &packet, 800);
+    let mut cmd = rotation_command(&input, &output_base, 2);
+    cmd.arg("--quiet");
+    if pipeline {
+        cmd.arg("--pipeline");
+    }
+
+    let output = cmd.output().expect("failed to run netscope binary");
     assert!(
         output.status.success(),
         "expected success, got stderr: {}",
@@ -245,9 +175,10 @@ fn run_rotation_retention_test(pipeline: bool) {
         !output_base.exists(),
         "rotation output should use numbered segments only"
     );
+    let initial = previous_segments.iter().copied().max().unwrap_or(1);
     assert!(
-        indices[0] > 1,
-        "oldest retained segment should be newer than the initial segment"
+        indices[0] > initial,
+        "expected segments through {initial} to be pruned, got {indices:?}"
     );
     assert_eq!(
         indices[1],
@@ -278,7 +209,7 @@ fn offline_pipeline_backpressures_and_processes_every_frame() {
     let packet_count = 10_000;
     let packet = make_tcp_ethernet_packet(128);
 
-    write_test_pcap(&input, 1, &packet, packet_count);
+    write_ethernet_pcap(&input, &packet, packet_count);
     std::fs::write(
         &config,
         "[pipeline]\nchannel_capacity = 1\n\n[flow]\ntimeout_secs = 0.0\n",
@@ -414,101 +345,33 @@ fn offline_pipeline_backpressures_and_processes_every_frame() {
     std::fs::remove_dir_all(&dir).expect("temporary test directory should be removed");
 }
 
-fn run_rotation_retention_restart_test(pipeline: bool) {
-    let dir = unique_temp_dir(if pipeline {
-        "pcap-rotation-restart-pipeline"
-    } else {
-        "pcap-rotation-restart-inline"
-    });
-    let input = dir.join("input.pcap");
-    let output_base = dir.join("capture.pcap");
-
-    File::create(rotation_segment_path(&output_base, 90)).expect("failed to create old segment");
-    File::create(rotation_segment_path(&output_base, 91)).expect("failed to create old segment");
-
-    let packet = make_large_ethernet_packet(4096);
-    write_test_pcap(&input, 1, &packet, 800);
-
-    let input_str = input
-        .to_str()
-        .expect("input path must be valid utf-8 for cli");
-    let output_str = output_base
-        .to_str()
-        .expect("output path must be valid utf-8 for cli");
-
-    let mut args = vec![
-        "--read-pcap",
-        input_str,
-        "--write-pcap",
-        output_str,
-        "--write-pcap-rotate-mb",
-        "1",
-        "--write-pcap-max-files",
-        "2",
-        "--quiet",
-    ];
-    if pipeline {
-        args.push("--pipeline");
-    }
-
-    let output = run_netscope(&args);
-    assert!(
-        output.status.success(),
-        "expected success, got stderr: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-
-    let mut indices: Vec<u64> = std::fs::read_dir(&dir)
-        .expect("failed to read temp dir")
-        .filter_map(|entry| entry.ok().map(|e| e.path()))
-        .filter_map(|path| parse_rotation_index(&path))
-        .collect();
-    indices.sort_unstable();
-
-    assert_eq!(
-        indices.len(),
-        2,
-        "expected retention to keep exactly 2 rotated files, got {:?}",
-        indices
-    );
-    assert!(
-        indices[0] > 91,
-        "expected old segments from previous runs to be pruned, got {:?}",
-        indices
-    );
-    assert_eq!(
-        indices[1],
-        indices[0] + 1,
-        "retained segments should be consecutive"
-    );
-
-    if let Err(err) = std::fs::remove_dir_all(&dir) {
-        eprintln!(
-            "warning: failed to delete temp test directory {}: {}",
-            dir.display(),
-            err
-        );
-    }
-}
-
 #[test]
 fn write_pcap_rotation_retains_latest_segments_inline() {
-    run_rotation_retention_test(false);
+    run_rotation_retention_test(false, &[]);
 }
 
 #[test]
 fn write_pcap_rotation_retains_latest_segments_pipeline() {
-    run_rotation_retention_test(true);
+    run_rotation_retention_test(true, &[]);
 }
 
 #[test]
 fn write_pcap_rotation_prunes_previous_run_segments_inline() {
-    run_rotation_retention_restart_test(false);
+    run_rotation_retention_test(false, &[90, 91]);
 }
 
 #[test]
 fn write_pcap_rotation_prunes_previous_run_segments_pipeline() {
-    run_rotation_retention_restart_test(true);
+    run_rotation_retention_test(true, &[90, 91]);
+}
+
+fn single_segment_command(dir: &Path, pipeline: bool) -> Command {
+    let mut cmd = rotation_command("input.pcap", "capture.pcap", 1);
+    cmd.current_dir(dir).arg("--quiet");
+    if pipeline {
+        cmd.args(["--pipeline", "--workers", "2"]);
+    }
+    cmd
 }
 
 #[test]
@@ -517,7 +380,7 @@ fn rotation_at_eof_and_empty_restarts_preserve_captures() {
         let dir = unique_temp_dir("rotation-eof");
         let input = dir.join("input.pcap");
         let packet = make_tcp_ethernet_packet(65_466);
-        write_test_pcap(&input, 1, &packet, 16); // last record crosses 1 MiB
+        write_ethernet_pcap(&input, &packet, 16); // last record crosses 1 MiB
         let original = std::fs::read(&input).unwrap();
         for name in [
             "capture.2025.pcap",
@@ -527,24 +390,10 @@ fn rotation_at_eof_and_empty_restarts_preserve_captures() {
             std::fs::write(dir.join(name), b"unrelated").unwrap();
         }
         let run = || {
-            let mut cmd = Command::new(env!("CARGO_BIN_EXE_netscope"));
-            cmd.current_dir(&dir).args([
-                "--read-pcap",
-                "input.pcap",
-                "--quiet",
-                "--write-pcap",
-                "capture.pcap",
-                "--write-pcap-rotate-mb",
-                "1",
-                "--write-pcap-max-files",
-                "1",
-                "--export-json",
-                "flows.json",
-            ]);
-            if pipeline {
-                cmd.args(["--pipeline", "--workers", "2"]);
-            }
-            let output = cmd.output().unwrap();
+            let output = single_segment_command(&dir, pipeline)
+                .args(["--export-json", "flows.json"])
+                .output()
+                .unwrap();
             assert!(
                 output.status.success(),
                 "{}",
@@ -556,7 +405,7 @@ fn rotation_at_eof_and_empty_restarts_preserve_captures() {
             let segment = dir.join(format!("capture.{index:06}.pcap"));
             assert_eq!(std::fs::read(segment).unwrap(), original);
         }
-        write_test_pcap(&input, 1, &packet, 0);
+        write_ethernet_pcap(&input, &packet, 0);
         run();
         let flows: serde_json::Value =
             serde_json::from_slice(&std::fs::read(dir.join("flows.json")).unwrap()).unwrap();
@@ -584,33 +433,23 @@ fn failed_segment_open_accounts_for_the_frame_and_preserves_prior_results() {
         for (blocked_segment, processed) in [(1, 0u64), (2, 16)] {
             let dir = unique_temp_dir("rotation-failure");
             let packet = make_tcp_ethernet_packet(65_466);
-            write_test_pcap(&dir.join("input.pcap"), 1, &packet, 20);
+            write_ethernet_pcap(&dir.join("input.pcap"), &packet, 20);
             std::fs::create_dir(dir.join(format!("capture.{blocked_segment:06}.pcap"))).unwrap();
             for export in ["flows.json", "flows.csv"] {
                 std::fs::write(dir.join(export), b"previous export").unwrap();
             }
-            let mut cmd = Command::new(env!("CARGO_BIN_EXE_netscope"));
-            cmd.current_dir(&dir).args([
-                "--read-pcap",
-                "input.pcap",
-                "--quiet",
-                "--write-pcap",
-                "capture.pcap",
-                "--write-pcap-rotate-mb",
-                "1",
-                "--write-pcap-max-files",
-                "1",
-                "--export-json",
-                "flows.json",
-                "--export-csv",
-                "flows.csv",
-                "--summary-json",
-                "summary.json",
-            ]);
-            if pipeline {
-                cmd.args(["--pipeline", "--workers", "2"]);
-            }
-            assert!(!cmd.output().unwrap().status.success());
+            let output = single_segment_command(&dir, pipeline)
+                .args([
+                    "--export-json",
+                    "flows.json",
+                    "--export-csv",
+                    "flows.csv",
+                    "--summary-json",
+                    "summary.json",
+                ])
+                .output()
+                .unwrap();
+            assert!(!output.status.success());
             let summary: serde_json::Value =
                 serde_json::from_slice(&std::fs::read(dir.join("summary.json")).unwrap()).unwrap();
             assert_eq!(summary["status"], "failed");
@@ -654,23 +493,9 @@ fn rotation_restart_uses_the_directorys_case_rules() {
     let original = dir.join("Capture.000001.pcap");
     std::fs::write(&original, b"previous capture").unwrap();
     let case_insensitive = dir.join("capture.000001.pcap").exists();
-    write_test_pcap(&dir.join("input.pcap"), 1, &make_tcp_ethernet_packet(0), 1);
+    write_ethernet_pcap(&dir.join("input.pcap"), &make_tcp_ethernet_packet(0), 1);
     let run = || {
-        let output = Command::new(env!("CARGO_BIN_EXE_netscope"))
-            .current_dir(&dir)
-            .args([
-                "--read-pcap",
-                "input.pcap",
-                "--quiet",
-                "--write-pcap",
-                "capture.pcap",
-                "--write-pcap-rotate-mb",
-                "1",
-                "--write-pcap-max-files",
-                "1",
-            ])
-            .output()
-            .unwrap();
+        let output = single_segment_command(&dir, false).output().unwrap();
         assert!(
             output.status.success(),
             "{}",

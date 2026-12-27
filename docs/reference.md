@@ -41,6 +41,8 @@ Use an expired-flow sink together with a final export to retain removed and rema
 
 Flow JSON is an array of records with `protocol`, `endpoint_a`/`endpoint_b` (`ip` and `port`), `first_seen`, `last_seen`, `duration_secs`, directional and total packet/byte counts, `avg_bps`, and TCP tracking fields (`tcp_state`, `client`, retransmission/order counts, RTT samples). CSV uses the same data as one row per flow. Flow endpoint order is canonical, and the A-to-B and B-to-A counts preserve direction. TCP state and tracking values are inferred from observed packets. Scale mode keeps RTT values null and retransmission/order counters at zero because those analyses are disabled.
 
+One cumulative TCP ACK can produce several RTT samples. `rtt_min_ms` is the smallest sample across the flow, including every sample from that ACK. `rtt_last_ms` is the last sample processed. Negative timestamp differences count as zero, so a zero minimum can reflect capture timing.
+
 `tls_sni` holds the first visible TLS server name on the flow. The `dns` object contains `queries` admitted to tracking, `matched_responses`, and `unanswered_queries`. Unanswered includes tracked queries still pending at the time of the snapshot and those whose matching window elapsed. `tracking_limit_hits` counts query observations that could not be admitted because storage was full. `nxdomain` and `servfail` count matched replies with those codes. `response_latency_min_ms`, `response_latency_avg_ms`, and `response_latency_max_ms` summarize matched replies and are null until the first match. See [DNS matching and limits](design.md#decode-and-tracking-scope).
 
 For offline DNS matching, expiry uses the latest capture timestamp read through the current frame, including unrelated or malformed frames. A query is still eligible at exactly five seconds. Once the reader has advanced beyond that window, an out-of-order reply cannot revive it. Latency uses the original query and reply timestamps.
@@ -78,7 +80,7 @@ Read `--summary-json` for machine-readable accounting. Check both the process ex
 | `flows_created`, `flows_expired`, `flows_evicted`, `alerts_emitted` | Observed flow lifecycle and alert events. |
 | `anomaly_saturation` | Cumulative evidence discards by limit for `syn_flood` and `port_scan`. Disabled detectors report zeros. |
 | `kernel_drops`, `interface_drops` | Separate libpcap drop counters; `null` for offline input or when unavailable. |
-| `output_errors` | Output open, write, flush, and export failures. |
+| `output_errors` | Output open, write, flush, and export failures. A failed alert or expired-flow sink is disabled and contributes one entry. If both expired-flow outputs fail, each has its own entry. |
 
 After workers drain, pipeline accounting reconciles `frames_read = dispatched_frames + dispatch_drops` and `dispatched_frames = worker_processed_frames + worker_failures`. A partial decode can increment `packets_parsed` and a malformed or unsupported counter. Offline replay waits for space in bounded worker queues. During live capture a full queue can cause a dispatch drop even if the frame was already recorded. Periodic dispatch counts cover one interval. The run summary reports the cumulative count after workers drain.
 
@@ -118,6 +120,8 @@ Capture metrics update on dashboard ticks and can lag behind packet processing. 
 The throughput card reports megabits per second (Mbps). Top Flows combines both directions. Its Endpoint A and Endpoint B columns correspond to the existing WebSocket `src_ip`/`src_port` and `dst_ip`/`dst_port` fields in canonical order. Either endpoint can initiate the conversation. Packet samples show each packet’s actual source and destination.
 
 The WebSocket `hello` message includes `sample_rate` from `web.sample_rate`. A value of 1 selects every packet for sampling, 2 selects every second packet, and 0 disables sampling. The label shows the configured rate. The Update control changes the display refresh interval, and Pause freezes the display while capture continues.
+
+Open `/?perf=1` for the performance overlay. The latency percentiles estimate the delay from a server stats tick to the browser starting to render it, including queue and refresh delays. They show `--` until a ping reply establishes the clock offset and a tick is sampled. Reconnecting resets the estimate and samples. Asymmetric ping delays can skew the estimate. The overlay's `drop` count measures gaps in the WebSocket frame sequence, separate from capture drops.
 
 On narrow screens the panels stack with Top Flows first. Scroll each wide table independently. To inspect a packet with the keyboard, tab to Packet samples, use the up and down arrows to choose a row, then press Enter or Space. Focus moves to Packet Detail. If new samples push the focused row out of the list, focus moves to the oldest remaining row.
 

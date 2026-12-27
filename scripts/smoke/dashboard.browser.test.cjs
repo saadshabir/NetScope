@@ -91,6 +91,31 @@ test('a new capture at the same rate can reuse IDs without retaining old rows', 
   await assertFocusedRow(page, 1);
 });
 
+test('packet IDs track only retained rows across eviction, reuse and reconnect', async t => {
+  const page = await dashboard(t);
+  const view = () => page.evaluate(() => ({
+    rows: Array.from(ui.packetsBody.rows, row => Number(row.dataset.id)),
+    ids: Array.from(recentPacketIds),
+  }));
+  const arrivals = Array.from({ length: 1200 }, (_, i) => (i ^ 1) + 1);
+  await page.evaluate(ids => {
+    for (const [index, id] of ids.entries()) {
+      receive({ type: 'packet_sample', id, ts: id, protocol: 'TCP' });
+      if ((index + 1) % 24 === 0) paint();
+    }
+    paint();
+    samples(800, 1); // Duplicate of a retained ID.
+  }, arrivals);
+  const retained = arrivals.slice(-500);
+  assert.deepEqual(await view(), { rows: retained.toReversed(), ids: retained });
+  await page.evaluate(() => samples(1, 1)); // Reuse an evicted ID.
+  retained.shift();
+  retained.push(1);
+  assert.deepEqual(await view(), { rows: retained.toReversed(), ids: retained });
+  await page.evaluate(() => hello(1));
+  assert.deepEqual(await view(), { rows: [], ids: [] });
+});
+
 async function assertFocusedRow(page, id) {
   const row = await page.evaluate(() => {
     const active = document.activeElement;

@@ -11,7 +11,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from workloads import BASE_TIMESTAMP, ROOT, _make_packet, generate_workload
+from workloads import BASE_TIMESTAMP, ROOT, _make_packet, _payload, generate_workload
 
 
 def checksum_valid(data: bytes) -> bool:
@@ -24,6 +24,13 @@ def checksum_valid(data: bytes) -> bool:
 
 
 class WorkloadChecksumTests(unittest.TestCase):
+    def test_payload_wraps_at_byte_boundaries(self) -> None:
+        for ident in (0, 1, 255, 256, 65535, 65536):
+            for length in (0, 1, 255, 256, 257, 1472):
+                with self.subTest(ident=ident, length=length):
+                    expected = bytes((ident + offset) & 0xFF for offset in range(length))
+                    self.assertEqual(_payload(ident, length), expected)
+
     def test_generated_protocol_checksums(self) -> None:
         seen: set[int] = set()
         for workload, count in (("steady-flow", 1), ("high-cardinality", 1), ("analysis-heavy", 1), ("mixed", 300)):

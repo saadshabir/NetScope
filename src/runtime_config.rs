@@ -202,16 +202,6 @@ fn override_option<T: Clone>(dst: &mut Option<T>, src: &Option<T>) {
     }
 }
 
-fn override_clearable_path(dst: &mut Option<PathBuf>, src: &Option<PathBuf>) {
-    if let Some(value) = src {
-        if value.as_os_str().is_empty() {
-            *dst = None;
-        } else {
-            *dst = Some(value.clone());
-        }
-    }
-}
-
 fn override_bool(dst: &mut bool, enable: bool, disable: bool) {
     if enable {
         *dst = true;
@@ -227,25 +217,21 @@ pub(crate) fn load_config(args: &cli::Cli) -> Result<RuntimeConfig, config::Conf
         None => config::Config::default(),
     };
 
-    let mut capture = base.capture.clone();
-    let mut run = base.run.clone();
-    let mut output = base.output.clone();
-    let mut flow = base.flow.clone();
-    let mut stats = base.stats.clone();
-    let mut analysis = base.analysis.clone();
-    let mut web = base.web.clone();
+    let mut capture = base.capture;
+    let mut run = base.run;
+    let mut output = base.output;
+    let mut flow = base.flow;
+    let mut stats = base.stats;
+    let mut analysis = base.analysis;
+    let mut web = base.web;
 
     if let Some(value) = &args.interface {
         capture.interface = Some(value.clone());
         capture.read_pcap = None;
     }
     if let Some(value) = &args.read_pcap {
-        if value.as_os_str().is_empty() {
-            capture.read_pcap = None;
-        } else {
-            capture.read_pcap = Some(value.clone());
-            capture.interface = None;
-        }
+        capture.read_pcap = Some(value.clone());
+        capture.interface = None;
     }
     override_option(&mut capture.filter, &args.filter);
     override_value(&mut run.count, &args.count);
@@ -261,9 +247,9 @@ pub(crate) fn load_config(args: &cli::Cli) -> Result<RuntimeConfig, config::Conf
     override_option(&mut output.export_json, &args.export_json);
     override_option(&mut output.export_csv, &args.export_csv);
     override_option(&mut output.summary_json, &args.summary_json);
-    override_clearable_path(&mut analysis.alerts_jsonl, &args.alerts_jsonl);
-    override_clearable_path(&mut output.expired_flows_jsonl, &args.expired_flows_jsonl);
-    override_clearable_path(&mut output.expired_flows_csv, &args.expired_flows_csv);
+    override_option(&mut analysis.alerts_jsonl, &args.alerts_jsonl);
+    override_option(&mut output.expired_flows_jsonl, &args.expired_flows_jsonl);
+    override_option(&mut output.expired_flows_csv, &args.expired_flows_csv);
 
     override_bool(
         &mut capture.promiscuous,
@@ -282,21 +268,16 @@ pub(crate) fn load_config(args: &cli::Cli) -> Result<RuntimeConfig, config::Conf
     override_value(&mut web.bind, &args.web_bind);
     override_value(&mut web.port, &args.web_port);
     override_bool(&mut web.tls.enabled, args.web_tls, args.no_web_tls);
-    override_clearable_path(&mut web.tls.cert_path, &args.web_tls_cert);
-    override_clearable_path(&mut web.tls.key_path, &args.web_tls_key);
+    override_option(&mut web.tls.cert_path, &args.web_tls_cert);
+    override_option(&mut web.tls.key_path, &args.web_tls_key);
     override_bool(&mut web.auth.enabled, args.web_auth, args.no_web_auth);
     override_value(&mut web.auth.username, &args.web_auth_user);
     if let Some(value) = &args.web_auth_pass_file {
-        if value.as_os_str().is_empty() {
-            web.auth.password_file = None;
-        } else {
-            web.auth.password_file = Some(value.clone());
-            web.auth.password = None;
-        }
+        web.auth.password_file = Some(value.clone());
+        web.auth.password = None;
     }
-    web.normalize();
 
-    let mut pipeline = base.pipeline.clone();
+    let mut pipeline = base.pipeline;
     if args.pipeline {
         pipeline.enabled = true;
     }
@@ -357,28 +338,55 @@ mod tests {
     }
 
     #[test]
-    fn cli_clearable_paths_override_config() {
+    fn empty_cli_paths_are_rejected_before_config_resolution() {
+        for flag in [
+            "--read-pcap",
+            "--alerts-jsonl",
+            "--expired-flows-jsonl",
+            "--expired-flows-csv",
+            "--web-tls-cert",
+            "--web-tls-key",
+            "--web-auth-pass-file",
+        ] {
+            let err = cli::Cli::try_parse_from(["netscope", flag, ""]).unwrap_err();
+            assert_eq!(err.kind(), clap::error::ErrorKind::InvalidValue, "{flag}");
+        }
+    }
+
+    #[test]
+    fn cli_paths_override_config_and_empty_toml_paths_stay_unset() {
         let path = write_temp_config(
             r#"
+[capture]
+interface = "eth0"
 [analysis]
 alerts_jsonl = "alerts.jsonl"
-
 [output]
-expired_flows_jsonl = "expired.jsonl"
+expired_flows_jsonl = ""
+[web.auth]
+password = "inline"
 "#,
         );
+        let args = cli::Cli::parse_from([
+            "netscope",
+            "--config",
+            path.to_str().unwrap(),
+            "--read-pcap",
+            "capture.pcap",
+            "--alerts-jsonl",
+            "override.jsonl",
+            "--web-auth-pass-file",
+            "password.txt",
+        ]);
+        let cfg = load_config(&args).unwrap();
+        fs::remove_file(path).unwrap();
 
-        let mut args = empty_cli();
-        args.config = Some(path.clone());
-        args.alerts_jsonl = Some(PathBuf::from(""));
-        args.expired_flows_jsonl = Some(PathBuf::from(""));
-
-        let cfg = load_config(&args).expect("config should load");
-
-        assert!(cfg.analysis.alerts_jsonl.is_none());
+        assert!(cfg.capture.interface.is_none());
+        assert_eq!(cfg.capture.read_pcap, Some("capture.pcap".into()));
+        assert_eq!(cfg.analysis.alerts_jsonl, Some("override.jsonl".into()));
         assert!(cfg.output.expired_flows_jsonl.is_none());
-
-        let _ = fs::remove_file(path);
+        assert_eq!(cfg.web.auth.password_file, Some("password.txt".into()));
+        assert!(cfg.web.auth.password.is_none());
     }
 
     #[test]

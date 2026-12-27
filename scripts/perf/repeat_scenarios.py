@@ -7,7 +7,6 @@ import argparse
 import json
 import os
 import re
-import socket
 import sys
 import tempfile
 from pathlib import Path
@@ -19,6 +18,7 @@ from run_offline import (
     aggregate_records,
     collect_environment,
     json_write,
+    repetitions,
     reserve_local_port,
     sha256_file,
     time_adapter,
@@ -115,19 +115,19 @@ def main() -> int:
             prior_repetitions = max(row["repetition"] for row in baseline_records)
             print(f"Repeating {scenario_id}: {args.warmups} warm-up + {args.repetitions} measured")
 
-            for index in range(1, args.warmups + 1):
+            phases = repetitions(args.warmups, args.repetitions)
+            for number, (phase, index) in enumerate(phases, start=prior_repetitions + 1):
+                port = None
                 if task["dashboard"]:
                     port = reserve_local_port()
-                    text = re.sub(r"(?m)^port = \d+$", f"port = {port}", base_config_text, count=1)
-                    if text == base_config_text:
+                    text, count = re.subn(r"(?m)^port = \d+$", f"port = {port}", base_config_text, count=1)
+                    if not count:
                         raise RuntimeError("dashboard config has no port setting to refresh")
                     stage_config.write_text(text)
-                else:
-                    port = None
                 record = _run_task(
                     task,
-                    phase="warmup",
-                    repetition=prior_repetitions + index,
+                    phase=phase,
+                    repetition=number,
                     binary=binary,
                     trace_path=trace_path,
                     manifest=manifest_copy,
@@ -142,32 +142,8 @@ def main() -> int:
                     binary_sha=binary_info["sha256"],
                 )
                 batch_records.append(record)
-
-            for index in range(1, args.repetitions + 1):
-                if task["dashboard"]:
-                    port = reserve_local_port()
-                    text = re.sub(r"(?m)^port = \d+$", f"port = {port}", base_config_text, count=1)
-                    stage_config.write_text(text)
-                else:
-                    port = None
-                record = _run_task(
-                    task,
-                    phase="measured",
-                    repetition=prior_repetitions + args.warmups + index,
-                    binary=binary,
-                    trace_path=trace_path,
-                    manifest=manifest_copy,
-                    config_path=stage_config,
-                    port=port,
-                    output_root=output_root,
-                    artifact_root=output_root,
-                    adapter=adapter,
-                    adapter_name=adapter_name,
-                    timeout=args.timeout_seconds,
-                    source=source,
-                    binary_sha=binary_info["sha256"],
-                )
-                batch_records.append(record)
+                if phase == "warmup":
+                    continue
                 print(
                     f"  {index}/{args.repetitions}: "
                     f"{record['metrics']['packet_throughput_per_second']:,.0f} packets/s"
@@ -222,6 +198,6 @@ def main() -> int:
 if __name__ == "__main__":
     try:
         raise SystemExit(main())
-    except (OSError, RuntimeError, ValueError, socket.error) as error:
+    except (OSError, RuntimeError, ValueError) as error:
         print(f"error: {error}", file=sys.stderr)
         raise SystemExit(1)

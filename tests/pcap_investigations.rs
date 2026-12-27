@@ -304,19 +304,14 @@ fn sorted_flows(flows: &[Value]) -> Vec<String> {
     records
 }
 
-fn assert_alert_count(run: &RunOutput, kind: &str, count: usize) {
-    assert_eq!(run.alerts.len(), count);
-    assert!(run.alerts.iter().all(|alert| alert["kind"] == kind));
-}
-
 #[test]
 fn normal_and_protocol_edge_fixtures_reconcile_and_match_across_modes() {
     let normal_inline = run_fixture("normal.pcap", false, true);
     let normal_pipeline = run_fixture_with_options("normal.pcap", true, true, true);
     assert_accounting("normal.pcap", &normal_inline, false);
     assert_accounting("normal.pcap", &normal_pipeline, true);
-    assert_alert_count(&normal_inline, "port_scan", 0);
-    assert_alert_count(&normal_pipeline, "port_scan", 0);
+    assert!(normal_inline.alerts.is_empty());
+    assert!(normal_pipeline.alerts.is_empty());
     assert_eq!(normal_inline.flows.len(), 2);
     assert_eq!(
         sorted_flows(&normal_inline.flows),
@@ -398,7 +393,7 @@ fn linux_sll2_fixture_reconciles_and_preserves_bidirectional_flows_across_modes(
 fn anomaly_fixtures_emit_versioned_inline_alerts_and_reject_pipeline_mode() {
     let scan_inline = run_fixture("port-scan.pcap", false, false);
     assert_accounting("port-scan.pcap", &scan_inline, false);
-    assert_alert_count(&scan_inline, "port_scan", 1);
+    assert_eq!(scan_inline.alerts.len(), 1);
     assert_pipeline_anomalies_rejected("port-scan.pcap");
     assert!(
         scan_inline.alerts[0]["description"]
@@ -410,14 +405,15 @@ fn anomaly_fixtures_emit_versioned_inline_alerts_and_reject_pipeline_mode() {
     assert!(scan_inline.alerts[0]["ts"].as_f64().is_some());
     assert_eq!(scan_inline.alerts[0]["kind"], "port_scan");
     assert_eq!(scan_inline.alerts[0]["source_ip"], "192.0.2.50");
-    assert!(scan_inline.alerts[0]["target_ip"].is_null());
+    assert_eq!(scan_inline.alerts[0].get("target_ip"), Some(&Value::Null));
+    assert_eq!(scan_inline.alerts[0].get("target_port"), Some(&Value::Null));
     assert_eq!(scan_inline.alerts[0]["window_secs"], 10.0);
     assert_eq!(scan_inline.alerts[0]["thresholds"]["unique_ports"], 4);
     assert_eq!(scan_inline.alerts[0]["observed"]["unique_ports"], 4);
 
     let flood_inline = run_fixture("syn-flood.pcap", false, false);
     assert_accounting("syn-flood.pcap", &flood_inline, false);
-    assert_alert_count(&flood_inline, "syn_flood", 1);
+    assert_eq!(flood_inline.alerts.len(), 1);
     assert_pipeline_anomalies_rejected("syn-flood.pcap");
     assert!(
         flood_inline.alerts[0]["description"]
@@ -427,7 +423,7 @@ fn anomaly_fixtures_emit_versioned_inline_alerts_and_reject_pipeline_mode() {
     );
     assert_eq!(flood_inline.alerts[0]["schema_version"], 1);
     assert_eq!(flood_inline.alerts[0]["kind"], "syn_flood");
-    assert!(flood_inline.alerts[0]["source_ip"].is_null());
+    assert_eq!(flood_inline.alerts[0].get("source_ip"), Some(&Value::Null));
     assert_eq!(flood_inline.alerts[0]["target_ip"], "203.0.113.200");
     assert_eq!(flood_inline.alerts[0]["target_port"], 443);
     assert_eq!(flood_inline.alerts[0]["window_secs"], 5.0);
@@ -441,6 +437,7 @@ fn anomaly_fixtures_emit_versioned_inline_alerts_and_reject_pipeline_mode() {
     ] {
         let pipeline = run_fixture_with_options(name, true, false, true);
         assert_accounting(name, &pipeline, true);
+        assert!(pipeline.alerts.is_empty(), "{name}");
         assert_eq!(sorted_flows(&inline.flows), sorted_flows(&pipeline.flows));
     }
 }

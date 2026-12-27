@@ -68,7 +68,6 @@ For parallel processing, `--pipeline` sends both directions of each flow to the 
 - [Design](docs/design.md) covers protocol support, flow expiry, worker queues, and development checks.
 - [Performance](docs/performance.md) reports offline benchmarks and measured packet loss during Linux live capture.
 - [Tool comparison](docs/comparison.md) examines the same PCAP with NetScope, tcpdump, TShark, Zeek, and Suricata.
-- [Changelog](CHANGELOG.md) lists release history and unreleased changes.
 
 ## License
 

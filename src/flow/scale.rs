@@ -12,13 +12,11 @@ pub(crate) struct ScaleFlowEntry {
     pub(crate) packets_a_to_b: u32,
     pub(crate) packets_b_to_a: u32,
     fin_seen: u8,
-    tcp_state: u8,
-    client: u8,
+    tcp_state: Option<TcpState>,
+    client: Option<FlowDirection>,
     pub(crate) referenced: bool,
     web_interval: u32,
 }
-
-const SCALE_TCP_STATE_NONE: u8 = 7;
 
 impl ScaleFlowEntry {
     pub(crate) fn new(ts: f64, protocol: FlowProtocol) -> Self {
@@ -36,8 +34,8 @@ impl ScaleFlowEntry {
             packets_a_to_b: 0,
             packets_b_to_a: 0,
             fin_seen: 0,
-            tcp_state: Self::encode_tcp_state(tcp_state),
-            client: Self::encode_client(None),
+            tcp_state,
+            client: None,
             referenced: false,
             web_interval: 0,
         }
@@ -84,17 +82,13 @@ impl ScaleFlowEntry {
             }
         }
         if let Some(flags) = flags {
-            let mut tcp_state = self.tcp_state();
-            let mut client = self.client();
             update_tcp_state_fields(
-                &mut tcp_state,
-                &mut client,
+                &mut self.tcp_state,
+                &mut self.client,
                 &mut self.fin_seen,
                 flags,
                 direction,
             );
-            self.set_tcp_state(tcp_state);
-            self.set_client(client);
         }
     }
 
@@ -130,67 +124,11 @@ impl ScaleFlowEntry {
 
     #[inline]
     pub(crate) fn tcp_state(&self) -> Option<TcpState> {
-        Self::decode_tcp_state(self.tcp_state)
-    }
-
-    #[inline]
-    fn set_tcp_state(&mut self, state: Option<TcpState>) {
-        self.tcp_state = Self::encode_tcp_state(state);
+        self.tcp_state
     }
 
     #[inline]
     pub(crate) fn client(&self) -> Option<FlowDirection> {
-        Self::decode_client(self.client)
-    }
-
-    #[inline]
-    fn set_client(&mut self, client: Option<FlowDirection>) {
-        self.client = Self::encode_client(client);
-    }
-
-    #[inline]
-    fn encode_tcp_state(state: Option<TcpState>) -> u8 {
-        match state {
-            Some(TcpState::SynSent) => 0,
-            Some(TcpState::SynAck) => 1,
-            Some(TcpState::Established) => 2,
-            Some(TcpState::FinWait) => 3,
-            Some(TcpState::Closed) => 4,
-            Some(TcpState::Reset) => 5,
-            Some(TcpState::Unknown) => 6,
-            None => SCALE_TCP_STATE_NONE,
-        }
-    }
-
-    #[inline]
-    fn decode_tcp_state(code: u8) -> Option<TcpState> {
-        match code {
-            0 => Some(TcpState::SynSent),
-            1 => Some(TcpState::SynAck),
-            2 => Some(TcpState::Established),
-            3 => Some(TcpState::FinWait),
-            4 => Some(TcpState::Closed),
-            5 => Some(TcpState::Reset),
-            6 => Some(TcpState::Unknown),
-            _ => None,
-        }
-    }
-
-    #[inline]
-    fn encode_client(client: Option<FlowDirection>) -> u8 {
-        match client {
-            Some(FlowDirection::AtoB) => 1,
-            Some(FlowDirection::BtoA) => 2,
-            None => 0,
-        }
-    }
-
-    #[inline]
-    fn decode_client(code: u8) -> Option<FlowDirection> {
-        match code {
-            1 => Some(FlowDirection::AtoB),
-            2 => Some(FlowDirection::BtoA),
-            _ => None,
-        }
+        self.client
     }
 }

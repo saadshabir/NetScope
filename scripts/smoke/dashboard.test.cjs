@@ -4,9 +4,9 @@ const { test } = require('node:test');
 const vm = require('node:vm');
 const html = require('node:fs').readFileSync(__dirname + '/../../web/static/index.html', 'utf8');
 
-function dashboard() {
+function dashboard(search = '') {
   const context = vm.createContext({
-    URLSearchParams, window: { location: {} }, location: {}, WebSocket: class {},
+    URLSearchParams, window: { location: { search } }, location: {}, WebSocket: class {},
     document: { addEventListener() {}, createElement: () => ({ appendChild() {} }) },
     requestAnimationFrame() {},
   });
@@ -79,4 +79,39 @@ test('unavailable drops remain distinct from measured zeros', () => {
   assert.equal(ui.cardKernelDrops.textContent, '0');
   assert.equal(ui.cardInterfaceDrops.textContent, '3');
   assert.equal(ui.cardDispatchDrops.textContent, '—');
+});
+
+test('latency uses the current connection’s clock estimate in either direction', () => {
+  const { run, frame, ui } = dashboard('?perf=1');
+  ui.perfOverlay = {};
+  run('Date.now = () => 1020');
+  frame(1, { server_ts: 1100 });
+  assert.match(ui.perfOverlay.textContent, /p50 --/);
+  // A 20 ms round trip places the server reply at 1010 in browser time.
+  run('handlePerfPong({ client_ts: 1000, server_ts: 1110 }); Date.now = () => 1520');
+  frame(2, { server_ts: 1600 });
+  assert.match(ui.perfOverlay.textContent, /p50 20\.0ms/);
+
+  run('connect(); ws.onopen(); Date.now = () => 2020');
+  frame(1, { server_ts: 1900 });
+  assert.match(ui.perfOverlay.textContent, /p50 --/);
+  run('handlePerfPong({ client_ts: 2000, server_ts: 1910 }); Date.now = () => 2540');
+  frame(2, { server_ts: 2400 });
+  assert.match(ui.perfOverlay.textContent, /p50 40\.0ms/);
+});
+
+test('every chart point retains its time when the history rolls over', () => {
+  const { run } = dashboard();
+  run(`for (let i = 0; i <= MAX_CHART_POINTS; i++) {
+    renderStatsTick({ mbps: i, pps: 0, active_flows: 0 }, 1000 * i);
+  }`);
+  const { labels, mbps } = run('chartData');
+  assert.equal(labels.length, 240);
+  const time = new Intl.DateTimeFormat(undefined, {
+    hour: '2-digit', minute: '2-digit', second: '2-digit'
+  });
+  for (let i = 0; i < labels.length; i++) {
+    assert.equal(mbps[i], i + 1);
+    assert.equal(labels[i], time.format(1000 * (i + 1)));
+  }
 });

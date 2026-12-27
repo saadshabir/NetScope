@@ -96,7 +96,6 @@ impl From<u16> for EtherType {
     }
 }
 
-// Remove repr(u16) since we have a variant with data
 impl EtherType {
     pub fn as_u16(&self) -> u16 {
         match self {
@@ -432,8 +431,6 @@ pub fn parse_packet_with_linktype(
         remaining = &remaining[4..];
     }
 
-    let unsupported_link_payload = ether_type
-        .is_some_and(|value| !matches!(value, EtherType::Ipv4 | EtherType::Ipv6 | EtherType::Arp));
     let (network, l4_data, ip_proto) = if let Some(link_ether_type) = ether_type {
         parse_network_from_ether_type(link_ether_type, remaining)?
     } else {
@@ -445,7 +442,7 @@ pub fn parse_packet_with_linktype(
         Some(NetworkHeader::Ipv6(header)) => header.is_non_initial_fragment(),
         Some(NetworkHeader::Arp(_)) | None => false,
     };
-    let unsupported_network_payload = ether_type.is_none() && network.is_none();
+    let unsupported_network_payload = network.is_none();
 
     // Layer 4: Transport
     let (transport, payload, transport_parse_error) = if non_initial_fragment {
@@ -471,10 +468,7 @@ pub fn parse_packet_with_linktype(
         network,
         transport,
         transport_parse_error,
-        unsupported: unsupported_link_payload
-            || unsupported_network_payload
-            || unsupported_ip_protocol
-            || non_initial_fragment,
+        unsupported: unsupported_network_payload || unsupported_ip_protocol || non_initial_fragment,
         payload,
     })
 }

@@ -1,5 +1,6 @@
 use serde::Serialize;
 use std::fmt;
+use std::hash::{Hash, Hasher};
 use std::net::IpAddr;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
@@ -27,46 +28,6 @@ impl fmt::Display for FlowProtocol {
             FlowProtocol::Tcp => write!(f, "tcp"),
             FlowProtocol::Udp => write!(f, "udp"),
         }
-    }
-}
-
-impl FlowProtocol {
-    #[inline]
-    fn as_u8(self) -> u8 {
-        match self {
-            FlowProtocol::Tcp => 6,
-            FlowProtocol::Udp => 17,
-        }
-    }
-
-    #[inline]
-    fn from_u8_compact(value: u8) -> Self {
-        match value {
-            6 => FlowProtocol::Tcp,
-            17 => FlowProtocol::Udp,
-            other => Self::unexpected_compact_proto(other),
-        }
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn unexpected_compact_proto(value: u8) -> Self {
-        use std::sync::atomic::{AtomicBool, Ordering};
-
-        static WARNED: AtomicBool = AtomicBool::new(false);
-        if !WARNED.swap(true, Ordering::Relaxed) {
-            tracing::warn!(
-                proto = value,
-                "unexpected IP protocol number in compact flow key; defaulting to tcp"
-            );
-        }
-
-        debug_assert!(
-            false,
-            "unexpected IP protocol number in compact flow key: {}",
-            value
-        );
-        FlowProtocol::Tcp
     }
 }
 
@@ -110,6 +71,21 @@ impl FlowKey {
     }
 }
 
+// Packed keys hash the IP protocol byte, while public keys hash the enum discriminant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(transparent)]
+struct PackedProtocol(FlowProtocol);
+
+impl Hash for PackedProtocol {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        state.write_u8(match self.0 {
+            FlowProtocol::Tcp => 6,
+            FlowProtocol::Udp => 17,
+        });
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(C)]
 pub(crate) struct PackedFlowKey<A> {
@@ -117,7 +93,7 @@ pub(crate) struct PackedFlowKey<A> {
     b_ip: A,
     a_port: u16,
     b_port: u16,
-    proto: u8,
+    proto: PackedProtocol,
     _pad: [u8; 3],
 }
 
@@ -131,7 +107,7 @@ impl<A: Ord> PackedFlowKey<A> {
             b_ip: b.0,
             a_port: a.1,
             b_port: b.1,
-            proto: protocol.as_u8(),
+            proto: PackedProtocol(protocol),
             _pad: [0; 3],
         }
     }
@@ -151,7 +127,7 @@ impl<A: Ord> PackedFlowKey<A> {
 
     fn expand(self, ip: impl Fn(A) -> IpAddr) -> FlowKey {
         FlowKey {
-            protocol: FlowProtocol::from_u8_compact(self.proto),
+            protocol: self.proto.0,
             a: Endpoint {
                 ip: ip(self.a_ip),
                 port: self.a_port,
@@ -234,73 +210,37 @@ impl CompactFlowKey {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    use std::net::{Ipv4Addr, Ipv6Addr};
 
-    fn sample_v4_compact_key() -> FlowKeyV4 {
-        let key = FlowKey {
-            protocol: FlowProtocol::Udp,
-            a: Endpoint {
-                ip: IpAddr::V4(Ipv4Addr::new(10, 1, 2, 3)),
-                port: 12345,
-            },
-            b: Endpoint {
-                ip: IpAddr::V4(Ipv4Addr::new(10, 9, 8, 7)),
-                port: 443,
-            },
-        };
-        match CompactFlowKey::from_flow_key(&key) {
-            Some(CompactFlowKey::V4(key)) => key,
-            _ => panic!("expected IPv4 key"),
-        }
-    }
-
-    fn sample_v6_compact_key() -> FlowKeyV6 {
-        let key = FlowKey {
-            protocol: FlowProtocol::Udp,
-            a: Endpoint {
-                ip: IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 1, 2, 3, 4, 5, 6)),
-                port: 5353,
-            },
-            b: Endpoint {
-                ip: IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 9, 8, 7, 6, 5, 4)),
-                port: 443,
-            },
-        };
-        match CompactFlowKey::from_flow_key(&key) {
-            Some(CompactFlowKey::V6(key)) => key,
-            _ => panic!("expected IPv6 key"),
-        }
-    }
-
-    #[cfg(debug_assertions)]
     #[test]
-    fn invalid_compact_proto_is_detected_in_debug() {
-        let mut key_v4 = sample_v4_compact_key();
-        key_v4.proto = 1;
-        let v4_panicked = std::panic::catch_unwind(|| key_v4.to_flow_key()).is_err();
-        assert!(
-            v4_panicked,
-            "v4 invalid proto should trigger debug assertion"
-        );
-
-        let mut key_v6 = sample_v6_compact_key();
-        key_v6.proto = 1;
-        let v6_panicked = std::panic::catch_unwind(|| key_v6.to_flow_key()).is_err();
-        assert!(
-            v6_panicked,
-            "v6 invalid proto should trigger debug assertion"
-        );
+    fn compact_keys_fit_flow_table_and_eviction_clock() {
+        assert_eq!(size_of::<FlowKeyV4>(), 16);
+        assert_eq!(size_of::<FlowKeyV6>(), 40);
+        assert!(size_of::<Option<CompactFlowKey>>() <= 44);
     }
 
-    #[cfg(not(debug_assertions))]
     #[test]
-    fn invalid_compact_proto_falls_back_to_tcp_in_release() {
-        let mut key_v4 = sample_v4_compact_key();
-        key_v4.proto = 1;
-        assert_eq!(key_v4.to_flow_key().protocol, FlowProtocol::Tcp);
+    fn compact_protocol_round_trips_and_hashes_as_ip_number() {
+        let hasher = ahash::RandomState::new();
+        let v4 = Ipv4Addr::LOCALHOST;
+        let v6 = Ipv6Addr::LOCALHOST;
+        for (protocol, number) in [(FlowProtocol::Tcp, 6u8), (FlowProtocol::Udp, 17u8)] {
+            let (v4_key, v4_dir) = FlowKeyV4::new(protocol, v4, 443, v4, 80);
+            let (v6_key, v6_dir) = FlowKeyV6::new(protocol, v6, 443, v6, 80);
+            assert_eq!(v4_dir, FlowDirection::BtoA);
+            assert_eq!(v6_dir, FlowDirection::BtoA);
+            for key in [CompactFlowKey::V4(v4_key), CompactFlowKey::V6(v6_key)] {
+                let full = key.to_flow_key();
+                assert_eq!(full.protocol, protocol);
+                assert_eq!(CompactFlowKey::from_flow_key(&full), Some(key));
+            }
 
-        let mut key_v6 = sample_v6_compact_key();
-        key_v6.proto = 1;
-        assert_eq!(key_v6.to_flow_key().protocol, FlowProtocol::Tcp);
+            let v4_ip = u32::from(v4);
+            let v6_ip = v6.octets();
+            let legacy_v4 = (v4_ip, v4_ip, 80u16, 443u16, number, [0u8; 3]);
+            let legacy_v6 = (v6_ip, v6_ip, 80u16, 443u16, number, [0u8; 3]);
+            assert_eq!(hasher.hash_one(v4_key), hasher.hash_one(legacy_v4));
+            assert_eq!(hasher.hash_one(v6_key), hasher.hash_one(legacy_v6));
+        }
     }
 }

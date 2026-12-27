@@ -13,45 +13,7 @@ use std::time::Duration;
 
 /// Build a realistic TCP/IPv4 SYN packet (Ethernet + IPv4 + TCP, 54 bytes).
 fn make_tcp_syn_packet(src_ip: [u8; 4], dst_ip: [u8; 4], src_port: u16, dst_port: u16) -> Vec<u8> {
-    let mut pkt = vec![0u8; 54]; // 14 eth + 20 ipv4 + 20 tcp
-
-    // Ethernet header
-    // dst mac
-    pkt[0..6].copy_from_slice(&[0xff, 0xff, 0xff, 0xff, 0xff, 0xff]);
-    // src mac
-    pkt[6..12].copy_from_slice(&[0x00, 0x11, 0x22, 0x33, 0x44, 0x55]);
-    // ethertype = IPv4
-    pkt[12] = 0x08;
-    pkt[13] = 0x00;
-
-    // IPv4 header (20 bytes, no options)
-    let ip = &mut pkt[14..34];
-    ip[0] = 0x45; // version=4, ihl=5
-    ip[1] = 0x00; // DSCP/ECN
-    let total_len: u16 = 40; // 20 ip + 20 tcp
-    ip[2..4].copy_from_slice(&total_len.to_be_bytes());
-    ip[4..6].copy_from_slice(&[0x00, 0x01]); // identification
-    ip[6] = 0x40; // flags: DF
-    ip[7] = 0x00; // fragment offset
-    ip[8] = 64; // TTL
-    ip[9] = 6; // protocol = TCP
-    ip[10..12].copy_from_slice(&[0x00, 0x00]); // checksum (skip)
-    ip[12..16].copy_from_slice(&src_ip);
-    ip[16..20].copy_from_slice(&dst_ip);
-
-    // TCP header (20 bytes, no options)
-    let tcp = &mut pkt[34..54];
-    tcp[0..2].copy_from_slice(&src_port.to_be_bytes());
-    tcp[2..4].copy_from_slice(&dst_port.to_be_bytes());
-    tcp[4..8].copy_from_slice(&1000u32.to_be_bytes()); // seq
-    tcp[8..12].copy_from_slice(&0u32.to_be_bytes()); // ack
-    tcp[12] = 0x50; // data offset = 5 (20 bytes)
-    tcp[13] = 0x02; // SYN flag
-    tcp[14..16].copy_from_slice(&65535u16.to_be_bytes()); // window
-    tcp[16..18].copy_from_slice(&[0x00, 0x00]); // checksum
-    tcp[18..20].copy_from_slice(&[0x00, 0x00]); // urgent ptr
-
-    pkt
+    make_tcp_flagged_packet(src_ip, dst_ip, src_port, dst_port, 1000, 0, 0x02)
 }
 
 /// Build a TCP data packet with payload.
@@ -158,15 +120,11 @@ fn bench_parse_packet(c: &mut Criterion) {
     group.throughput(Throughput::Elements(1));
 
     group.bench_function("tcp_syn_54B", |b| {
-        b.iter(|| {
-            let _ = netscope::protocol::parse_packet(black_box(&syn_pkt));
-        })
+        b.iter(|| netscope::protocol::parse_packet(black_box(&syn_pkt)))
     });
 
     group.bench_function("tcp_data_1454B", |b| {
-        b.iter(|| {
-            let _ = netscope::protocol::parse_packet(black_box(&data_pkt));
-        })
+        b.iter(|| netscope::protocol::parse_packet(black_box(&data_pkt)))
     });
 
     group.finish();

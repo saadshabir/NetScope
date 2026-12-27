@@ -10,6 +10,23 @@ This page documents NetScope's offline benchmark system, optimization measuremen
 
 ## Results
 
+### 2026-12-27 offline DNS expiry
+
+When 4,096 queries were pending and individual slots began to expire, admitting another query could require scanning the entire table. The [bounded expiry heap](design.md#decode-and-tracking-scope) reduced median replay time from 189.46 to 20.27 ms on that trace. The burst and flow-eviction cases were slightly slower, with overlapping ranges.
+
+| Synthetic DNS trace | Baseline median [range], ms | With expiry heap median [range], ms |
+| --- | ---: | ---: |
+| 20,480 unanswered queries, 1 ms apart | 189.46 [173.95–201.23] | 20.27 [18.60–29.99] |
+| Same spacing with late packets and replies to some queries | 126.34 [117.28–163.12] | 22.62 [20.07–30.58] |
+| 20,480 unanswered queries, 2 ms apart | 20.81 [19.19–24.85] | 20.33 [18.43–25.36] |
+| 50,000 queries, 1 ms apart, each answered after 500 µs | 44.39 [40.49–58.86] | 44.16 [36.15–50.69] |
+| Five bursts of 4,096 unanswered queries, 300 µs apart within each burst, 7 s between starts | 21.12 [19.60–25.36] | 21.69 [19.53–23.18] |
+| First trace with `--max-flows 4500` | 17.21 [16.73–20.02] | 18.17 [17.67–19.19] |
+
+These custom Ethernet PCAPs used UDP A queries for `www.example.net` from `192.0.2.1` to `192.0.2.2:53`. Query index `i` started at zero and supplied the transaction ID and source port `12000 + (i % 8192)`. In the second trace, timestamps for indices divisible by 17 were 4,300 µs earlier, preserving file order. Queries at indices divisible by 13 received replies 500 µs after their recorded timestamps.
+
+The comparison used default-feature release builds of `90df1a7` and the revised code on macOS 27.3.1 with Rust 1.93.1. One warm-up pair preceded nine measured pairs per trace, alternating which binary ran first. Timings cover the whole process running inline with `--quiet --no-stats --read-pcap <trace>` and stdout discarded. Separate verification runs matched on summaries excluding elapsed time and on sorted retained and removed flow records. These short local replays measure neither live capture nor pipeline throughput.
+
 ### 2026-12-05 offline flow expiry and reporting
 
 The expiry comparison replays 70,000 distinct flows, one new flow per capture-second. With a four-hour timeout, the table retains 14,401 flows at steady state and one flow expires at each subsequent checkpoint. Both builds processed every frame and expired 55,599 flows. In a baseline CPU profile of the first 34,000 frames, 750 of 752 main-thread samples were in flow expiry. The bounded tracker now checks the front of its eviction queue when it has established that flows are ordered by last-seen time. Late arrivals and updates can invalidate that order. Sparse unordered queues are scanned directly, and large batches of expired flows can still use a sequential table sweep.
@@ -209,6 +226,8 @@ python3 scripts/perf/run_offline.py \
 
 The runner reports medians and min–max ranges for packet throughput, decimal Mbps, process CPU, CPU seconds per million packets, and peak RSS. Timing begins at process launch and includes PCAP open/read, processing, summary output, and shutdown; it excludes compilation and trace generation. CPU and memory measurements are collected outside NetScope's packet-processing path. macOS uses `/usr/bin/time -l`; Linux uses `/usr/bin/time` and `perf` adapters. The Linux adapter is implemented but has not been exercised on this macOS host.
 
+On Linux, the environment record uses the CPU model or hardware name when available. Power source lists the supply types exposed by sysfs. A system with both a battery and a mains adapter can list both, regardless of which is supplying power.
+
 To collect a separate CPU profile without mixing profiler overhead into timed repetitions:
 
 ```bash
@@ -238,7 +257,11 @@ The benchmark scripts are separate from the live-capture/drop validation. A PCAP
 
 ## Live capture and packet loss
 
-Use the isolated Linux procedure in [`scripts/perf/live_capture.py`](../scripts/perf/live_capture.py). It creates one deterministic, finite `steady-flow` trace, sets up capture on the receiver end of a named `veth` pair, and runs each offered rate three times. The sender transmits only after NetScope emits `NETSCOPE_READY`; the event includes the selected interface, BPF filter, snaplen, requested capture buffer, promiscuous/immediate modes, worker count, and per-worker queue capacity.
+Run [the Linux live benchmark](../scripts/perf/live_capture.py) as your normal user in an isolated network namespace. Install `iproute2`, `tcpreplay`, GNU `/usr/bin/time`, Rust/Cargo and util-linux with `/usr/bin/setpriv`. The runner uses cached `sudo` authorization to start the capture and replay commands under your UID, GID and supplementary groups with only `CAP_NET_RAW`. The summary and captured PCAP belong to you and retain [mode `0600`](reference.md#output-behavior). Running as root skips this identity change.
+
+The runner checks this setup before building. The capability bounding set must allow `CAP_NET_RAW`. Use Python 3.11 or later with terminal-bound `sudo` credentials. Older Python versions create a separate session and may lose access to the cached authorization.
+
+The runner creates one deterministic, finite `steady-flow` trace, sets up capture on the receiver end of a named `veth` pair, and runs each offered rate three times. The sender transmits only after NetScope emits `NETSCOPE_READY`. The event includes the selected interface, BPF filter, snaplen, requested capture buffer, promiscuous/immediate modes, worker count, and per-worker queue capacity.
 
 Create the isolated pair. The runner builds the release binary with `cargo build --locked --release` and saves the exact source inputs and build output before measuring:
 
@@ -261,7 +284,7 @@ python3 scripts/perf/live_capture.py \
 
 The default run retains the generated trace and every captured PCAP, about 3.2 GB of packet data before logs and JSON. Lower the rate list or `--duration-seconds` when less storage is available; each setting change belongs in the saved run record.
 
-The runner requires Linux, `iproute2`, `tcpreplay`, GNU `/usr/bin/time`, Rust/Cargo, and a cached `sudo` authorization. It verifies the veth kind, UP state, reciprocal peer indexes, names, and fixed MAC addresses before running. The BPF filter is fixed to the generated trace; a preflight scan rejects a trace if any packet fails to match. Each trial has a finite `tcpreplay --limit`, scales its replay timeout to the requested rate, and gives NetScope up to 15 seconds to finish capture and worker shutdown after replay; process groups receive SIGINT and escalate to TERM/KILL if needed. A rate trial contributes to the bracket only when `tcpreplay` exits successfully, reports the full requested packet count, and achieves at least 99.5% of the requested rate. The report labels the bracket by requested rate and lists each achieved rate, so it does not claim an exact achieved rate. Larger rate shortfalls or incomplete replays remain inconclusive for sender/capture reconciliation unless separate drop counters or captured-versus-processed accounting prove a drop. The readiness event confirms the buffer size requested from libpcap; the OS does not provide a portable readback of the actual allocated capture buffer. The veth pair adds no IP addresses or routes. When finished, remove only this named pair:
+The runner verifies the veth kind, UP state, reciprocal peer indexes, names, and fixed MAC addresses before running. The BPF filter is fixed to the generated trace; a preflight scan rejects a trace if any packet fails to match. Each trial has a finite `tcpreplay --limit`, scales its replay timeout to the requested rate, and gives NetScope up to 15 seconds to finish capture and worker shutdown after replay; process groups receive SIGINT and escalate to TERM/KILL if needed. A rate trial contributes to the bracket only when `tcpreplay` exits successfully, reports the full requested packet count, and achieves at least 99.5% of the requested rate. The report labels the bracket by requested rate and lists each achieved rate, so it does not claim an exact achieved rate. Larger rate shortfalls or incomplete replays remain inconclusive for sender/capture reconciliation unless separate drop counters or captured-versus-processed accounting prove a drop. The readiness event confirms the buffer size requested from libpcap; the OS does not provide a portable readback of the actual allocated capture buffer. The veth pair adds no IP addresses or routes. When finished, remove only this named pair:
 
 ```bash
 sudo scripts/perf/live-veth.sh status

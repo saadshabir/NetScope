@@ -42,8 +42,13 @@ impl ExpiredFlowSinks {
     pub fn open(jsonl: Option<&Path>, csv: Option<&Path>) -> Self {
         let mut errors = Vec::new();
         ExpiredFlowSinks {
-            jsonl: open_optional_jsonl_sink(jsonl, "expired flows jsonl", &mut errors),
-            csv: open_optional_csv_sink(csv, "expired flows csv", &mut errors),
+            jsonl: open_optional_sink(jsonl, "expired flows jsonl", &mut errors, JsonlSink::new),
+            csv: open_optional_sink(
+                csv,
+                "expired flows csv",
+                &mut errors,
+                ExpiredFlowCsvSink::new,
+            ),
             errors,
         }
     }
@@ -57,59 +62,24 @@ impl ExpiredFlowSinks {
             return Ok(());
         }
 
-        let mut failure = None;
-        let mut disable_jsonl = false;
-        if let Some(sink) = self.jsonl.as_mut() {
-            for event in events {
-                if let Err(err) = sink.write(event) {
-                    self.errors
-                        .push(format!("expired flows jsonl write error: {err}"));
-                    tracing::warn!(error = %err, "expired flows jsonl disabled after write error");
-                    failure.get_or_insert(err);
-                    disable_jsonl = true;
-                    break;
-                }
-            }
-            if !disable_jsonl && let Err(err) = sink.flush() {
-                self.errors
-                    .push(format!("expired flows jsonl flush error: {err}"));
-                tracing::warn!(error = %err, "expired flows jsonl disabled after flush error");
-                failure.get_or_insert(err);
-                disable_jsonl = true;
-            }
-        }
-        if disable_jsonl {
-            self.jsonl = None;
-        }
-
-        let mut disable_csv = false;
-        if let Some(sink) = self.csv.as_mut() {
-            for event in events {
-                if let Err(err) = sink.write(event) {
-                    self.errors
-                        .push(format!("expired flows csv write error: {err}"));
-                    tracing::warn!(error = %err, "expired flows csv disabled after write error");
-                    failure.get_or_insert(err);
-                    disable_csv = true;
-                    break;
-                }
-            }
-            if !disable_csv && let Err(err) = sink.flush() {
-                self.errors
-                    .push(format!("expired flows csv flush error: {err}"));
-                tracing::warn!(error = %err, "expired flows csv disabled after flush error");
-                failure.get_or_insert(err);
-                disable_csv = true;
-            }
-        }
-        if disable_csv {
-            self.csv = None;
-        }
-
-        match failure {
-            Some(err) => Err(err),
-            None => Ok(()),
-        }
+        // Always try both outputs, returning the first error after recording each failure.
+        let jsonl = write_batch(
+            &mut self.jsonl,
+            events,
+            "expired flows jsonl",
+            &mut self.errors,
+            JsonlSink::write,
+            JsonlSink::flush,
+        );
+        let csv = write_batch(
+            &mut self.csv,
+            events,
+            "expired flows csv",
+            &mut self.errors,
+            ExpiredFlowCsvSink::write,
+            ExpiredFlowCsvSink::flush,
+        );
+        jsonl.and(csv)
     }
 
     fn take_errors(&mut self) -> Vec<String> {
@@ -131,24 +101,14 @@ impl OutputSinks {
         expired_flows_csv: Option<&Path>,
     ) -> Self {
         let mut errors = Vec::new();
-        let alerts_jsonl = match alerts_jsonl {
-            Some(path) => match AlertJsonlSink::open(path) {
-                Ok(sink) => Some(sink),
-                Err(err) => {
-                    errors.push(format!(
-                        "failed to open alerts jsonl '{}': {err}",
-                        path.display()
-                    ));
-                    tracing::warn!(
-                        error = %err,
-                        path = %path.display(),
-                        "alerts jsonl disabled"
-                    );
-                    None
-                }
-            },
-            None => None,
-        };
+        let alerts_jsonl = alerts_jsonl.and_then(|path| {
+            AlertJsonlSink::open(path)
+                .inspect_err(|err| {
+                    errors.push(err.to_string());
+                    tracing::warn!(error = %err, "alerts jsonl disabled");
+                })
+                .ok()
+        });
 
         OutputSinks {
             alerts_jsonl,
@@ -162,21 +122,14 @@ impl OutputSinks {
     }
 
     pub fn write_alert<T: Serialize>(&mut self, alert: &T) -> Result<(), std::io::Error> {
-        let mut disable_alerts = false;
         if let Some(sink) = self.alerts_jsonl.as_mut()
             && let Err(err) = sink.write_alert(alert)
         {
             self.errors
                 .push(format!("alerts jsonl output error: {err}"));
             tracing::warn!(error = %err, "alerts jsonl disabled after write error");
-            disable_alerts = true;
-            if disable_alerts {
-                self.alerts_jsonl = None;
-            }
-            return Err(err);
-        }
-        if disable_alerts {
             self.alerts_jsonl = None;
+            return Err(err);
         }
         Ok(())
     }
@@ -195,56 +148,88 @@ impl OutputSinks {
     }
 }
 
-fn open_optional_jsonl_sink(
+fn open_optional_sink<T>(
     path: Option<&Path>,
     label: &str,
     errors: &mut Vec<String>,
-) -> Option<JsonlSink> {
-    match path {
-        Some(path) => match JsonlSink::new(path) {
-            Ok(sink) => Some(sink),
-            Err(err) => {
-                errors.push(format!(
-                    "failed to open {} '{}': {err}",
-                    label,
-                    path.display()
-                ));
-                tracing::warn!(
-                    error = %err,
-                    path = %path.display(),
-                    "failed to open {}; output disabled",
-                    label
-                );
-                None
-            }
-        },
-        None => None,
-    }
+    open: impl FnOnce(&Path) -> std::io::Result<T>,
+) -> Option<T> {
+    let path = path?;
+    open(path)
+        .inspect_err(|err| {
+            errors.push(format!("failed to open {label} '{}': {err}", path.display()));
+            tracing::warn!(error = %err, path = %path.display(), "failed to open {label}; output disabled");
+        })
+        .ok()
 }
 
-fn open_optional_csv_sink(
-    path: Option<&Path>,
+fn write_batch<T>(
+    output: &mut Option<T>,
+    events: &[ExpiredFlowEvent],
     label: &str,
     errors: &mut Vec<String>,
-) -> Option<ExpiredFlowCsvSink> {
-    match path {
-        Some(path) => match ExpiredFlowCsvSink::new(path) {
-            Ok(sink) => Some(sink),
-            Err(err) => {
-                errors.push(format!(
-                    "failed to open {} '{}': {err}",
-                    label,
-                    path.display()
-                ));
-                tracing::warn!(
-                    error = %err,
-                    path = %path.display(),
-                    "failed to open {}; output disabled",
-                    label
-                );
-                None
+    mut write: impl FnMut(&mut T, &ExpiredFlowEvent) -> std::io::Result<()>,
+    flush: impl FnOnce(&mut T) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let Some(sink) = output else {
+        return Ok(());
+    };
+    let result = events
+        .iter()
+        .try_for_each(|event| write(sink, event))
+        .map_err(|err| ("write", err))
+        .and_then(|()| flush(sink).map_err(|err| ("flush", err)));
+    if let Err((action, err)) = result {
+        errors.push(format!("{label} {action} error: {err}"));
+        tracing::warn!(error = %err, "{label} disabled after {action} error");
+        *output = None;
+        return Err(err);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_failures_report_each_output_and_path_once() {
+        let dir = std::env::temp_dir();
+        let mut sinks = OutputSinks::open(Some(&dir), Some(&dir), Some(&dir));
+        let errors = sinks.take_errors();
+        assert_eq!(errors.len(), 3);
+        for (error, label) in
+            errors
+                .iter()
+                .zip(["alerts jsonl", "expired flows jsonl", "expired flows csv"])
+        {
+            let prefix = format!("failed to open {label} '{}': ", dir.display());
+            assert!(error.starts_with(&prefix), "{error}");
+            assert_eq!(error.matches(&prefix).count(), 1, "{error}");
+        }
+        assert!(sinks.take_errors().is_empty());
+    }
+
+    #[test]
+    fn failed_alert_is_propagated_recorded_once_and_disables_the_sink() {
+        struct BrokenAlert;
+        impl Serialize for BrokenAlert {
+            fn serialize<S: serde::Serializer>(&self, _: S) -> Result<S::Ok, S::Error> {
+                Err(serde::ser::Error::custom("broken alert"))
             }
-        },
-        None => None,
+        }
+
+        let path =
+            std::env::temp_dir().join(format!("netscope-alert-{}.jsonl", std::process::id()));
+        let mut sinks = OutputSinks::open(Some(&path), None, None);
+        let err = sinks.write_alert(&BrokenAlert).unwrap_err();
+        assert_eq!(err.to_string(), "alert write error: broken alert");
+        assert!(sinks.alerts_jsonl.is_none());
+        sinks.write_alert(&BrokenAlert).unwrap();
+        assert_eq!(
+            sinks.take_errors(),
+            [format!("alerts jsonl output error: {err}")]
+        );
+        std::fs::remove_file(path).unwrap();
     }
 }
